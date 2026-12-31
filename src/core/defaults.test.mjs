@@ -6,6 +6,7 @@ import {
   STORE_SCHEMA_VERSION,
   createEmptySnapshot,
 } from "./defaults.ts";
+import { STARTER_FEEDS } from "./starter-feeds.ts";
 
 test("reader themes define all four palettes", () => {
   assert.deepEqual(Object.keys(READER_THEMES).sort(), ["ink", "oled", "paper", "sepia"]);
@@ -37,4 +38,17 @@ test("createEmptySnapshot returns isolated copies", () => {
   first.prefs.fontSize = 22;
   assert.equal(second.feeds.length, 0);
   assert.equal(second.prefs.fontSize, DEFAULT_READER_PREFS.fontSize);
+});
+
+test("STARTER_FEEDS contains 15 unique HTTPS verified feeds", () => {
+  assert.equal(STARTER_FEEDS.length, 15);
+  const seen = new Set();
+  for (const feed of STARTER_FEEDS) {
+    assert.ok(feed.title.trim().length > 0);
+    assert.ok(feed.folderName.trim().length > 0);
+    assert.equal(new URL(feed.url).protocol, "https:");
+    assert.equal(new URL(feed.siteUrl).protocol, "https:");
+    assert.ok(!seen.has(feed.url), `duplicate starter feed URL: ${feed.url}`);
+    seen.add(feed.url);
+  }
 });
