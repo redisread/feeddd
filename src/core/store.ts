@@ -1,0 +1,774 @@
+import type {
+  DiscoveredFeed,
+  FeedddStore,
+  FullTextResult,
+  HttpFetcher,
+  KeyValueStorage,
+  OpmlImportResult,
+  RefreshFeedResult,
+  RefreshSummary,
+  StoreListener,
+} from "./contracts.ts";
+import { createEmptySnapshot, DEFAULT_READER_PREFS, STORE_SCHEMA_VERSION } from "./defaults.ts";
+import { discoverFeeds, parseFeed } from "./feed-parser.ts";
+import { extractMainContent, htmlToReaderBlocks, resolveUrl } from "./html.ts";
+import { exportOpml, parseOpml } from "./opml.ts";
+import { evaluateRules } from "./rules.ts";
+import { createHttpFetcher, createMemoryStorage } from "./storage.ts";
+import type {
+  Article,
+  ArticleFilter,
+  Feed,
+  FilterRule,
+  Folder,
+  Highlight,
+  ReaderPrefs,
+  StarterFeed,
+  StoreSnapshot,
+} from "./types.ts";
+
+const STORAGE_KEY = "feeddd:store:v1";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface CreateFeedddStoreOptions {
+  storage?: KeyValueStorage;
+  fetcher?: HttpFetcher;
+  now?: () => number;
+  generateId?: (prefix: string) => string;
+  storageKey?: string;
+}
+
+function defaultIdGenerator(): (prefix: string) => string {
+  let seq = 0;
+  return (prefix: string) =>
+    `${prefix}_${Date.now().toString(36)}_${(++seq).toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function normalizeFeedUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("Feed URL cannot be empty");
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(withScheme);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only http and https feed URLs are supported");
+  }
+  return parsed.href;
+}
+
+function articleMatchesQuery(article: Article, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (article.title.toLowerCase().includes(needle)) return true;
+  if (article.summary.toLowerCase().includes(needle)) return true;
+  if (article.author?.toLowerCase().includes(needle)) return true;
+  if (article.tags?.some((tag) => tag.toLowerCase().includes(needle))) return true;
+  const blocks = article.fullTextBlocks ?? article.blocks;
+  for (const block of blocks) {
+    if (
+      (block.type === "paragraph" || block.type === "heading" || block.type === "blockquote") &&
+      block.text.toLowerCase().includes(needle)
+    ) {
+      return true;
+    }
+    if (block.type === "list" && block.items.some((i) => i.toLowerCase().includes(needle))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cloneSnapshot(state: StoreSnapshot): StoreSnapshot {
+  return {
+    ...state,
+    feeds: state.feeds.slice(),
+    folders: state.folders.slice(),
+    articles: state.articles.slice(),
+    highlights: state.highlights.slice(),
+    rules: state.rules.slice(),
+    prefs: { ...state.prefs },
+  };
+}
+
+export function createFeedddStore(options: CreateFeedddStoreOptions = {}): FeedddStore {
+  const storage = options.storage ?? createMemoryStorage();
+  const fetcher = options.fetcher ?? createHttpFetcher();
+  const now = options.now ?? (() => Date.now());
+  const makeId = options.generateId ?? defaultIdGenerator();
+  const storageKey = options.storageKey ?? STORAGE_KEY;
+
+  let state: StoreSnapshot = createEmptySnapshot();
+  const listeners = new Set<StoreListener>();
+
+  const emit = () => {
+    const snap = cloneSnapshot(state);
+    for (const listener of listeners) {
+      listener(snap);
+    }
+  };
+
+  const persist = async () => {
+    const payload = JSON.stringify({
+      ...state,
+      isRefreshing: false,
+    });
+    await storage.setItem(storageKey, payload);
+  };
+
+  const applyRulesToAll = () => {
+    const feedMap = new Map(state.feeds.map((feed) => [feed.id, feed]));
+    state.articles = state.articles.map((article) => {
+      const evalResult = evaluateRules(article, feedMap.get(article.feedId), state.rules);
+      return {
+        ...article,
+        isMuted: evalResult.muted,
+        isHighlightedByRule: evalResult.highlighted,
+        isStarred: evalResult.shouldStar ? true : article.isStarred,
+      };
+    });
+  };
+
+  const ensureFolder = (folderName: string | undefined): string | null => {
+    const trimmed = folderName?.trim();
+    if (!trimmed) return null;
+    const existing = state.folders.find(
+      (folder) => folder.name.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (existing) return existing.id;
+    const folder: Folder = {
+      id: makeId("fld"),
+      name: trimmed,
+      order: state.folders.length,
+      createdAt: now(),
+    };
+    state.folders = [...state.folders, folder];
+    return folder.id;
+  };
+
+  const mergeParsedArticles = (feed: Feed, parsedArticles: ReturnType<typeof parseFeed>["articles"]): number => {
+    const existingIds = new Set(
+      state.articles
+        .filter((a) => a.feedId === feed.id)
+        .map((a) => a.externalId),
+    );
+    const fetchedAt = now();
+    const additions: Article[] = [];
+
+    for (const item of parsedArticles) {
+      if (existingIds.has(item.externalId)) continue;
+      existingIds.add(item.externalId);
+      const base: Article = {
+        id: makeId("art"),
+        feedId: feed.id,
+        externalId: item.externalId,
+        url: item.url,
+        title: item.title,
+        author: item.author,
+        summary: item.summary,
+        contentHtml: item.contentHtml,
+        blocks: item.blocks,
+        coverImageUrl: item.coverImageUrl,
+        publishedAt: item.publishedAt,
+        fetchedAt,
+        readTimeMinutes: item.readTimeMinutes,
+        isRead: false,
+        isStarred: false,
+        isReadLater: false,
+        tags: item.tags,
+      };
+      const evalResult = evaluateRules(base, feed, state.rules);
+      base.isMuted = evalResult.muted;
+      base.isHighlightedByRule = evalResult.highlighted;
+      if (evalResult.shouldStar) base.isStarred = true;
+      additions.push(base);
+    }
+
+    if (additions.length > 0) {
+      state.articles = [...additions, ...state.articles];
+    }
+    return additions.length;
+  };
+
+  const refreshSingleFeed = async (feedId: string, emitAfter: boolean): Promise<RefreshFeedResult> => {
+    const idx = state.feeds.findIndex((f) => f.id === feedId);
+    if (idx === -1) {
+      return { feedId, status: "error", addedCount: 0, error: "Feed not found" };
+    }
+    const current = state.feeds[idx];
+    const reqHeaders: Record<string, string> = {
+      Accept: "application/atom+xml, application/rss+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
+    };
+    if (current.etag) reqHeaders["If-None-Match"] = current.etag;
+    if (current.lastModified) reqHeaders["If-Modified-Since"] = current.lastModified;
+
+    try {
+      const response = await fetcher.get(current.url, reqHeaders);
+      const checkedAt = now();
+      if (response.status === 304) {
+        state.feeds = state.feeds.map((f) =>
+          f.id === feedId ? { ...f, lastFetchedAt: checkedAt, health: "ok", lastError: undefined, errorCount: 0 } : f,
+        );
+        if (emitAfter) {
+          await persist();
+          emit();
+        }
+        return { feedId, status: "not_modified", addedCount: 0 };
+      }
+
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const parsed = parseFeed(response.body, current.url, checkedAt);
+      const addedCount = mergeParsedArticles(current, parsed.articles);
+      const newestPublished = parsed.articles.reduce<number | undefined>(
+        (max, item) => (max === undefined || item.publishedAt > max ? item.publishedAt : max),
+        current.lastPublishedAt,
+      );
+
+      state.feeds = state.feeds.map((f) =>
+        f.id === feedId
+          ? {
+              ...f,
+              title: f.title || parsed.title,
+              siteUrl: f.siteUrl || parsed.siteUrl,
+              description: f.description ?? parsed.description,
+              iconUrl: f.iconUrl ?? parsed.iconUrl,
+              language: f.language ?? parsed.language,
+              format: parsed.format,
+              etag: response.headers.etag ?? f.etag,
+              lastModified: response.headers["last-modified"] ?? f.lastModified,
+              lastFetchedAt: checkedAt,
+              lastPublishedAt: newestPublished,
+              health: "ok",
+              lastError: undefined,
+              errorCount: 0,
+            }
+          : f,
+      );
+
+      if (emitAfter) {
+        await persist();
+        emit();
+      }
+      return { feedId, status: "updated", addedCount };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      state.feeds = state.feeds.map((f) =>
+        f.id === feedId
+          ? {
+              ...f,
+              lastFetchedAt: now(),
+              health: "error",
+              lastError: message,
+              errorCount: f.errorCount + 1,
+            }
+          : f,
+      );
+      if (emitAfter) {
+        await persist();
+        emit();
+      }
+      return { feedId, status: "error", addedCount: 0, error: message };
+    }
+  };
+
+  const queryArticles = (filter: ArticleFilter = {}): Article[] => {
+    const view = filter.view ?? "all";
+    const sortOrder = filter.sortOrder ?? state.prefs.sortOrder;
+    const includeMuted = filter.includeMuted ?? false;
+    const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
+    const highlightedArticleIds = new Set(state.highlights.map((h) => h.articleId));
+    const cutoffToday = now() - DAY_MS;
+
+    let result = state.articles.filter((article) => {
+      if (!includeMuted && article.isMuted && view !== "starred" && view !== "read_later" && view !== "highlights") {
+        return false;
+      }
+      if (filter.feedId !== undefined && filter.feedId !== null && article.feedId !== filter.feedId) {
+        return false;
+      }
+      if (filter.folderId !== undefined) {
+        const feed = feedMap.get(article.feedId);
+        if ((feed?.folderId ?? null) !== filter.folderId) return false;
+      }
+      if (filter.unreadOnly && article.isRead) return false;
+
+      if (view === "today" && article.publishedAt < cutoffToday) return false;
+      if (view === "unread" && article.isRead) return false;
+      if (view === "starred" && !article.isStarred) return false;
+      if (view === "read_later" && !article.isReadLater) return false;
+      if (view === "highlights" && !highlightedArticleIds.has(article.id)) return false;
+
+      if (filter.query && !articleMatchesQuery(article, filter.query)) return false;
+      return true;
+    });
+
+    result.sort((a, b) =>
+      sortOrder === "oldest" ? a.publishedAt - b.publishedAt : b.publishedAt - a.publishedAt,
+    );
+    if (filter.limit && filter.limit > 0) {
+      result = result.slice(0, filter.limit);
+    }
+    return result;
+  };
+
+  const store: FeedddStore = {
+    getSnapshot() {
+      return cloneSnapshot(state);
+    },
+
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    async init(initOptions) {
+      const raw = await storage.getItem(storageKey);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as Partial<StoreSnapshot>;
+          state = {
+            version: STORE_SCHEMA_VERSION,
+            feeds: Array.isArray(parsed.feeds) ? parsed.feeds : [],
+            folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+            articles: Array.isArray(parsed.articles) ? parsed.articles : [],
+            highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
+            rules: Array.isArray(parsed.rules) ? parsed.rules : [],
+            prefs: { ...DEFAULT_READER_PREFS, ...(parsed.prefs ?? {}) },
+            lastRefreshAt: parsed.lastRefreshAt,
+            isRefreshing: false,
+          };
+          applyRulesToAll();
+        } catch {
+          state = createEmptySnapshot();
+        }
+      }
+
+      if (state.feeds.length === 0 && initOptions?.starterPack?.length) {
+        const createdAt = now();
+        const feeds: Feed[] = initOptions.starterPack.map((starter: StarterFeed) => ({
+          id: makeId("feed"),
+          url: starter.url,
+          siteUrl: starter.siteUrl,
+          title: starter.title,
+          description: starter.description,
+          folderId: ensureFolder(starter.folderName),
+          format: starter.format ?? "rss",
+          language: starter.language,
+          health: "ok",
+          errorCount: 0,
+          createdAt,
+        }));
+        state.feeds = feeds;
+        await persist();
+      }
+
+      emit();
+    },
+
+    queryArticles,
+
+    getArticle(id) {
+      return state.articles.find((article) => article.id === id);
+    },
+
+    getFeed(id) {
+      return state.feeds.find((feed) => feed.id === id);
+    },
+
+    getUnreadCount(scope) {
+      const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
+      let count = 0;
+      for (const article of state.articles) {
+        if (article.isRead || article.isMuted) continue;
+        if (scope?.feedId && article.feedId !== scope.feedId) continue;
+        if (scope?.folderId !== undefined) {
+          const feed = feedMap.get(article.feedId);
+          if ((feed?.folderId ?? null) !== scope.folderId) continue;
+        }
+        count++;
+      }
+      return count;
+    },
+
+    getHighlightsForArticle(articleId) {
+      return state.highlights
+        .filter((h) => h.articleId === articleId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+    },
+
+    search(query, limit = 50) {
+      return queryArticles({ query, includeMuted: true, limit });
+    },
+
+    async markRead(articleId, read = true) {
+      const stamp = read ? now() : undefined;
+      let changed = false;
+      state.articles = state.articles.map((article) => {
+        if (article.id !== articleId || article.isRead === read) return article;
+        changed = true;
+        return { ...article, isRead: read, readAt: stamp };
+      });
+      if (!changed) return;
+      await persist();
+      emit();
+    },
+
+    async markAllRead(scope) {
+      const candidates = new Set(
+        queryArticles({
+          feedId: scope?.feedId,
+          folderId: scope?.folderId,
+          view: scope?.view === "today" ? "today" : "unread",
+          includeMuted: false,
+        }).map((a) => a.id),
+      );
+      if (candidates.size === 0) return 0;
+      const stamp = now();
+      let updated = 0;
+      state.articles = state.articles.map((article) => {
+        if (!candidates.has(article.id) || article.isRead) return article;
+        updated++;
+        return { ...article, isRead: true, readAt: stamp };
+      });
+      if (updated > 0) {
+        await persist();
+        emit();
+      }
+      return updated;
+    },
+
+    async toggleStar(articleId) {
+      let next = false;
+      state.articles = state.articles.map((article) => {
+        if (article.id !== articleId) return article;
+        next = !article.isStarred;
+        return { ...article, isStarred: next };
+      });
+      await persist();
+      emit();
+      return next;
+    },
+
+    async toggleReadLater(articleId) {
+      let next = false;
+      state.articles = state.articles.map((article) => {
+        if (article.id !== articleId) return article;
+        next = !article.isReadLater;
+        return { ...article, isReadLater: next };
+      });
+      await persist();
+      emit();
+      return next;
+    },
+
+    async fetchFullText(articleId): Promise<FullTextResult> {
+      const article = state.articles.find((a) => a.id === articleId);
+      if (!article) throw new Error("Article not found");
+      const response = await fetcher.get(article.url, {
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`Failed to fetch article: HTTP ${response.status}`);
+      }
+      const extracted = extractMainContent(response.body);
+      const blocks = htmlToReaderBlocks(extracted.html, response.url || article.url);
+      const fetchedAt = now();
+      state.articles = state.articles.map((a) =>
+        a.id === articleId ? { ...a, fullTextBlocks: blocks, fullTextFetchedAt: fetchedAt } : a,
+      );
+      await persist();
+      emit();
+      return {
+        articleId,
+        url: response.url || article.url,
+        blocks,
+        fetchedAt,
+        title: extracted.title,
+      };
+    },
+
+    async addHighlight(input) {
+      const article = state.articles.find((a) => a.id === input.articleId);
+      if (!article) throw new Error("Article not found");
+      const ts = now();
+      const highlight: Highlight = {
+        id: makeId("hl"),
+        articleId: input.articleId,
+        feedId: article.feedId,
+        blockId: input.blockId,
+        quote: input.quote.trim(),
+        note: input.note?.trim() || undefined,
+        color: input.color ?? "yellow",
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      state.highlights = [highlight, ...state.highlights];
+      await persist();
+      emit();
+      return highlight;
+    },
+
+    async updateHighlight(id, patch) {
+      const ts = now();
+      state.highlights = state.highlights.map((h) =>
+        h.id === id
+          ? {
+              ...h,
+              note: patch.note !== undefined ? patch.note.trim() || undefined : h.note,
+              color: patch.color ?? h.color,
+              updatedAt: ts,
+            }
+          : h,
+      );
+      await persist();
+      emit();
+    },
+
+    async removeHighlight(id) {
+      state.highlights = state.highlights.filter((h) => h.id !== id);
+      await persist();
+      emit();
+    },
+
+    async addFeed(input) {
+      const url = normalizeFeedUrl(input.url);
+      const existing = state.feeds.find((f) => f.url === url);
+      if (existing) return existing;
+
+      const response = await fetcher.get(url, {
+        Accept:
+          "application/atom+xml, application/rss+xml, application/feed+json, application/xml, text/xml, text/html;q=0.8",
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`Failed to fetch feed: HTTP ${response.status}`);
+      }
+
+      let feedUrl = response.url || url;
+      let feedResponse = response;
+      let body = response.body;
+      let parsed;
+      try {
+        parsed = parseFeed(body, feedUrl, now());
+      } catch {
+        const discovered = discoverFeeds(body, feedUrl);
+        if (discovered.length === 0) {
+          throw new Error("No RSS, Atom, or JSON Feed found at that URL");
+        }
+        feedUrl = discovered[0].url;
+        feedResponse = await fetcher.get(feedUrl);
+        if (feedResponse.status < 200 || feedResponse.status >= 300) {
+          throw new Error(`Failed to fetch discovered feed: HTTP ${feedResponse.status}`);
+        }
+        body = feedResponse.body;
+        parsed = parseFeed(body, feedUrl, now());
+      }
+
+      const duplicate = state.feeds.find((f) => f.url === feedUrl);
+      if (duplicate) return duplicate;
+
+      const checkedAt = now();
+      const feed: Feed = {
+        id: makeId("feed"),
+        url: feedUrl,
+        siteUrl: resolveUrl(parsed.siteUrl, feedUrl) ?? feedUrl,
+        title: input.title?.trim() || parsed.title,
+        description: parsed.description,
+        iconUrl: parsed.iconUrl,
+        folderId: input.folderId ?? null,
+        format: parsed.format,
+        language: parsed.language,
+        etag: feedResponse.headers.etag,
+        lastModified: feedResponse.headers["last-modified"],
+        lastFetchedAt: checkedAt,
+        lastPublishedAt: parsed.articles.reduce<number | undefined>(
+          (max, item) => (max === undefined || item.publishedAt > max ? item.publishedAt : max),
+          undefined,
+        ),
+        health: "ok",
+        errorCount: 0,
+        createdAt: checkedAt,
+      };
+      state.feeds = [...state.feeds, feed];
+      mergeParsedArticles(feed, parsed.articles);
+      await persist();
+      emit();
+      return feed;
+    },
+
+    async updateFeed(id, patch) {
+      state.feeds = state.feeds.map((f) => (f.id === id ? { ...f, ...patch } : f));
+      if (patch.muted !== undefined || patch.folderId !== undefined) {
+        applyRulesToAll();
+      }
+      await persist();
+      emit();
+    },
+
+    async removeFeed(id) {
+      state.feeds = state.feeds.filter((f) => f.id !== id);
+      state.articles = state.articles.filter((a) => a.feedId !== id);
+      state.highlights = state.highlights.filter((h) => h.feedId !== id);
+      state.rules = state.rules.filter((r) => r.feedId !== id);
+      await persist();
+      emit();
+    },
+
+    async addFolder(name) {
+      const trimmed = name.trim();
+      if (!trimmed) throw new Error("Folder name cannot be empty");
+      const folder: Folder = {
+        id: makeId("fld"),
+        name: trimmed,
+        order: state.folders.length,
+        createdAt: now(),
+      };
+      state.folders = [...state.folders, folder];
+      await persist();
+      emit();
+      return folder;
+    },
+
+    async renameFolder(id, name) {
+      const trimmed = name.trim();
+      if (!trimmed) throw new Error("Folder name cannot be empty");
+      state.folders = state.folders.map((f) => (f.id === id ? { ...f, name: trimmed } : f));
+      await persist();
+      emit();
+    },
+
+    async removeFolder(id) {
+      state.folders = state.folders.filter((f) => f.id !== id);
+      state.feeds = state.feeds.map((f) => (f.folderId === id ? { ...f, folderId: null } : f));
+      state.rules = state.rules.map((r) => (r.folderId === id ? { ...r, folderId: undefined } : r));
+      await persist();
+      emit();
+    },
+
+    async discoverFeeds(siteUrl): Promise<DiscoveredFeed[]> {
+      const url = normalizeFeedUrl(siteUrl);
+      const response = await fetcher.get(url);
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return discoverFeeds(response.body, response.url || url);
+    },
+
+    async refreshFeed(feedId) {
+      return refreshSingleFeed(feedId, true);
+    },
+
+    async refreshAll(): Promise<RefreshSummary> {
+      const startedAt = now();
+      state.isRefreshing = true;
+      emit();
+
+      const results: RefreshFeedResult[] = [];
+      const feedIds = state.feeds.map((f) => f.id);
+      for (const feedId of feedIds) {
+        results.push(await refreshSingleFeed(feedId, false));
+      }
+
+      const finishedAt = now();
+      state.isRefreshing = false;
+      state.lastRefreshAt = finishedAt;
+      await persist();
+      emit();
+
+      return {
+        startedAt,
+        finishedAt,
+        results,
+        totalAdded: results.reduce((sum, r) => sum + r.addedCount, 0),
+        errorCount: results.filter((r) => r.status === "error").length,
+      };
+    },
+
+    async importOpml(xml): Promise<OpmlImportResult> {
+      const parsed = parseOpml(xml);
+      const folderBefore = state.folders.length;
+      const existingUrls = new Set(state.feeds.map((f) => f.url));
+      let feedsAdded = 0;
+      let feedsSkipped = 0;
+      const errors: string[] = [];
+
+      for (const item of parsed.feeds) {
+        try {
+          const url = normalizeFeedUrl(item.url);
+          if (existingUrls.has(url)) {
+            feedsSkipped++;
+            continue;
+          }
+          existingUrls.add(url);
+          const folderId = ensureFolder(item.folderName);
+          const feed: Feed = {
+            id: makeId("feed"),
+            url,
+            siteUrl: item.siteUrl,
+            title: item.title,
+            folderId,
+            format: "rss",
+            health: "ok",
+            errorCount: 0,
+            createdAt: now(),
+          };
+          state.feeds = [...state.feeds, feed];
+          feedsAdded++;
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      await persist();
+      emit();
+      return {
+        foldersAdded: state.folders.length - folderBefore,
+        feedsAdded,
+        feedsSkipped,
+        errors,
+      };
+    },
+
+    exportOpml() {
+      return exportOpml(state.folders, state.feeds);
+    },
+
+    async addRule(input) {
+      const rule: FilterRule = {
+        ...input,
+        id: makeId("rule"),
+        createdAt: now(),
+      };
+      state.rules = [rule, ...state.rules];
+      applyRulesToAll();
+      await persist();
+      emit();
+      return rule;
+    },
+
+    async updateRule(id, patch) {
+      state.rules = state.rules.map((r) => (r.id === id ? { ...r, ...patch } : r));
+      applyRulesToAll();
+      await persist();
+      emit();
+    },
+
+    async removeRule(id) {
+      state.rules = state.rules.filter((r) => r.id !== id);
+      applyRulesToAll();
+      await persist();
+      emit();
+    },
+
+    async updatePrefs(patch): Promise<ReaderPrefs> {
+      state.prefs = { ...state.prefs, ...patch };
+      await persist();
+      emit();
+      return { ...state.prefs };
+    },
+  };
+
+  return store;
+}
