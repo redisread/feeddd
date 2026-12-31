@@ -18,7 +18,7 @@ export function HighlightsView(props: {
     props.feeds.find((f) => f.id === id)?.title ?? "订阅源";
 
   return (
-    <View class="flex-1" style={{ backgroundColor: props.palette.background }}>
+    <View class="w-full min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: props.palette.background }}>
       <View
         class="border-b px-5 py-3.5"
         style={{

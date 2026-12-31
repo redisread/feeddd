@@ -472,7 +472,7 @@ export function FeedddApp(props: {
 
   return (
     <View
-      class="flex-1 pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
+      class="w-full min-w-0 flex-1 overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
       style={{ backgroundColor: palette().background }}
       onKeyDown={handleKeyDown}
     >
@@ -480,7 +480,7 @@ export function FeedddApp(props: {
         <View
           role="status"
           accessibilityLiveRegion="polite"
-          class="flex-row items-center justify-between gap-2 border-b px-4 py-1.5"
+          class="w-full min-w-0 flex-row items-center justify-between gap-2 border-b px-4 py-1.5"
           style={{
             backgroundColor: snapshot().isRefreshing
               ? palette().accentSoft
@@ -489,15 +489,17 @@ export function FeedddApp(props: {
           }}
         >
           <Text
-            class="text-xs font-medium"
+            class="min-w-0 flex-1 text-xs font-medium"
             style={{
               color: snapshot().isRefreshing ? palette().accent : palette().mutedForeground,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
             }}
           >
             {snapshot().isRefreshing ? "正在同步订阅源…" : refreshNotice()}
           </Text>
           {!snapshot().isRefreshing && refreshNotice() ? (
-            <View class="flex-row items-center gap-1">
+            <View class="shrink-0 flex-row items-center gap-1">
               <PillButton
                 label="重试"
                 onPress={() => void runRefresh()}
@@ -517,7 +519,7 @@ export function FeedddApp(props: {
         </View>
       ) : null}
       {layout() === "desktop" ? (
-        <View class="flex-1 flex-row">
+        <View class="w-full min-w-0 flex-1 flex-row overflow-hidden">
           {sidebarNode(false)}
           {isHighlightsScreen() ? (
             highlightsNode(32)
@@ -529,11 +531,11 @@ export function FeedddApp(props: {
           )}
         </View>
       ) : layout() === "tablet" ? (
-        <View class="flex-1 flex-row">
+        <View class="w-full min-w-0 flex-1 flex-row overflow-hidden">
           {isHighlightsScreen() ? (
-            <View class="flex-1">
+            <View class="min-w-0 flex-1 overflow-hidden">
               <View
-                class="flex-row items-center gap-2 border-b px-4 py-2.5"
+                class="w-full min-w-0 flex-row items-center gap-2 border-b px-4 py-2.5"
                 style={{
                   backgroundColor: palette().surface,
                   borderColor: palette().border,
@@ -556,8 +558,8 @@ export function FeedddApp(props: {
           )}
         </View>
       ) : (
-        <View class="flex-1 flex-col">
-          <View class="flex-1">
+        <View class="w-full min-w-0 flex-1 flex-col overflow-hidden">
+          <View class="w-full min-w-0 flex-1 overflow-hidden">
             {mobileScreen() === "reader" ? (
               readerNode({
                 onBack: () => mobileScreen.set("list"),
@@ -566,9 +568,9 @@ export function FeedddApp(props: {
             ) : mobileTab() === "feeds" ? (
               sidebarNode(true)
             ) : mobileTab() === "saved" ? (
-              <View class="flex-1">
+              <View class="w-full min-w-0 flex-1 overflow-hidden">
                 <View
-                  class="flex-row items-center gap-1.5 border-b px-4 py-2.5"
+                  class="w-full min-w-0 flex-row items-center gap-1.5 border-b px-4 py-2.5"
                   style={{
                     backgroundColor: palette().surface,
                     borderColor: palette().border,
@@ -621,7 +623,7 @@ export function FeedddApp(props: {
             />
           ) : mobileScreen() !== "reader" ? (
             <View
-              class="flex-row items-center justify-around border-t px-2 py-2"
+              class="w-full min-w-0 flex-row items-center justify-around overflow-hidden border-t px-2 py-2"
               style={{
                 backgroundColor: palette().surface,
                 borderColor: palette().border,
@@ -635,7 +637,7 @@ export function FeedddApp(props: {
                       role="button"
                       accessibilityLabel={t().title}
                       onPress={() => onMobileTabSelect(t().id)}
-                      class="min-h-10 flex-1 items-center justify-center rounded-full px-2 py-1"
+                      class="min-h-10 min-w-0 flex-1 items-center justify-center rounded-full px-2 py-1"
                       style={{
                         backgroundColor: active() ? palette().accentSoft : "transparent",
                       }}

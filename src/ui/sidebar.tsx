@@ -45,7 +45,11 @@ export function Sidebar(props: {
 
   return (
     <View
-      class={props.fullWidth ? "flex-1" : "w-[236px] border-r"}
+      class={
+        props.fullWidth
+          ? "w-full min-w-0 flex-1 overflow-hidden"
+          : "w-[236px] shrink-0 overflow-hidden border-r"
+      }
       style={{
         backgroundColor: props.palette.surface,
         borderColor: props.palette.border,
