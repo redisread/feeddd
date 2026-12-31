@@ -7,6 +7,7 @@ import type {
   ThemePalette,
 } from "../core/index.ts";
 import { CountBadge, HealthDot, PillButton } from "./components.tsx";
+import { formatRelativeTime } from "./format.ts";
 
 export const SMART_VIEWS: Array<{ id: SmartView; label: string; short: string }> = [
   { id: "today", label: "今天", short: "今天" },
@@ -200,19 +201,40 @@ export function Sidebar(props: {
                           >
                             <View class="min-w-0 flex-1 flex-row items-center gap-2">
                               <HealthDot health={feed().health} palette={props.palette} />
-                              <Text
-                                class="text-sm"
-                                style={{
-                                  color: feedSelected()
-                                    ? props.palette.accent
-                                    : props.palette.foreground,
-                                  fontWeight: feedSelected() ? "600" : "400",
-                                  numberOfLines: 1,
-                                  textOverflow: "ellipsis",
-                                }}
-                              >
-                                {feed().title}
-                              </Text>
+                              <View class="min-w-0 flex-1">
+                                <Text
+                                  class="text-sm"
+                                  style={{
+                                    color: feedSelected()
+                                      ? props.palette.accent
+                                      : props.palette.foreground,
+                                    fontWeight: feedSelected() ? "600" : "400",
+                                    numberOfLines: 1,
+                                    textOverflow: "ellipsis",
+                                  }}
+                                >
+                                  {feed().title}
+                                </Text>
+                                {feed().health === "error" && feed().lastError ? (
+                                  <Text
+                                    class="text-[10px]"
+                                    style={{
+                                      color: "#DC2626",
+                                      numberOfLines: 1,
+                                      textOverflow: "ellipsis",
+                                    }}
+                                  >
+                                    异常：{feed().lastError}
+                                  </Text>
+                                ) : feed().lastFetchedAt ? (
+                                  <Text
+                                    class="text-[10px]"
+                                    style={{ color: props.palette.mutedForeground }}
+                                  >
+                                    更新于 {formatRelativeTime(feed().lastFetchedAt!)}
+                                  </Text>
+                                ) : null}
+                              </View>
                             </View>
                             {showCounts() ? (
                               <CountBadge
