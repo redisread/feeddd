@@ -8,6 +8,10 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const FETCH_TIMEOUT_MS = 10_000;
 
+export interface WorkerEnv {
+  ASSETS?: { fetch(request: Request): Promise<Response> };
+}
+
 export function isBlockedHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!host) return true;
@@ -16,14 +20,24 @@ export function isBlockedHostname(hostname: string): boolean {
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host === "metadata.google.internal" ||
-    host === "::1" ||
-    host === "::" ||
-    host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd")
+    host === "metadata.google.internal"
   ) {
     return true;
+  }
+
+  // IPv6 literal checks only apply when the host contains ':'.
+  if (host.includes(":")) {
+    if (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("::ffff:")
+    ) {
+      return true;
+    }
+    return false;
   }
 
   // IPv4 literal checks (loopback, RFC1918, link-local, CGNAT, unspecified)
@@ -96,12 +110,15 @@ async function fetchWithValidatedRedirects(
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env?: WorkerEnv): Promise<Response> {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
     const url = new URL(request.url);
     if (url.pathname !== "/api/fetch") {
+      if (env?.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
       return new Response("Not Found", { status: 404, headers: corsHeaders() });
     }
     if (request.method !== "GET") {

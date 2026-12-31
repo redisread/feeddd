@@ -29,6 +29,8 @@ import type {
 
 const STORAGE_KEY = "feeddd:store:v1";
 const DAY_MS = 24 * 60 * 60 * 1000;
+const REFRESH_CONCURRENCY = 5;
+const MAX_ARTICLES_PER_FEED = 40;
 
 export interface CreateFeedddStoreOptions {
   storage?: KeyValueStorage;
@@ -36,6 +38,8 @@ export interface CreateFeedddStoreOptions {
   now?: () => number;
   generateId?: (prefix: string) => string;
   storageKey?: string;
+  maxArticlesPerFeed?: number;
+  refreshConcurrency?: number;
 }
 
 function defaultIdGenerator(): (prefix: string) => string {
@@ -95,6 +99,8 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
   const now = options.now ?? (() => Date.now());
   const makeId = options.generateId ?? defaultIdGenerator();
   const storageKey = options.storageKey ?? STORAGE_KEY;
+  const maxArticlesPerFeed = options.maxArticlesPerFeed ?? MAX_ARTICLES_PER_FEED;
+  const refreshConcurrency = Math.max(1, options.refreshConcurrency ?? REFRESH_CONCURRENCY);
 
   let state: StoreSnapshot = createEmptySnapshot();
   const listeners = new Set<StoreListener>();
@@ -106,9 +112,34 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
     }
   };
 
+  const pruneArticlesForStorage = (articles: Article[], highlights: Highlight[]): Article[] => {
+    const highlightedIds = new Set(highlights.map((h) => h.articleId));
+    const perFeedCount = new Map<string, number>();
+    const sorted = [...articles].sort((a, b) => b.publishedAt - a.publishedAt);
+    const kept: Article[] = [];
+
+    for (const article of sorted) {
+      const pinned = article.isStarred || article.isReadLater || highlightedIds.has(article.id);
+      if (!pinned) {
+        const count = perFeedCount.get(article.feedId) ?? 0;
+        if (count >= maxArticlesPerFeed) continue;
+        perFeedCount.set(article.feedId, count + 1);
+      }
+      // Drop bulky raw HTML once structured blocks exist to stay inside NSH Storage quotas.
+      if (article.blocks.length > 0 && article.contentHtml !== undefined) {
+        const { contentHtml: _drop, ...compact } = article;
+        kept.push(compact);
+      } else {
+        kept.push(article);
+      }
+    }
+    return kept;
+  };
+
   const persist = async () => {
     const payload = JSON.stringify({
       ...state,
+      articles: pruneArticlesForStorage(state.articles, state.highlights),
       isRefreshing: false,
     });
     await storage.setItem(storageKey, payload);
@@ -665,11 +696,19 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       state.isRefreshing = true;
       emit();
 
-      const results: RefreshFeedResult[] = [];
       const feedIds = state.feeds.map((f) => f.id);
-      for (const feedId of feedIds) {
-        results.push(await refreshSingleFeed(feedId, false));
-      }
+      const results: RefreshFeedResult[] = new Array(feedIds.length);
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < feedIds.length) {
+          const idx = cursor++;
+          results[idx] = await refreshSingleFeed(feedIds[idx], false);
+        }
+      };
+
+      const workerCount = Math.min(refreshConcurrency, feedIds.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       const finishedAt = now();
       state.isRefreshing = false;

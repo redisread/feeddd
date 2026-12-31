@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateTargetUrl } from "../../worker/index.ts";
+import worker, { validateTargetUrl } from "../../worker/index.ts";
 import { discoverFeeds, parseFeed } from "./feed-parser.ts";
 import { estimateReadTimeMinutes, extractMainContent, htmlToReaderBlocks } from "./html.ts";
 import { exportOpml, parseOpml } from "./opml.ts";
@@ -295,7 +295,14 @@ test("FeedddStore supports discovery, conditional 304 refresh, highlights, searc
 });
 
 test("validateTargetUrl blocks SSRF targets and permits public HTTPS feeds", () => {
-  assert.equal(validateTargetUrl("https://simonwillison.net/atom/everything/").hostname, "simonwillison.net");
+  for (const ok of [
+    "https://simonwillison.net/atom/everything/",
+    "https://fdroid.org/repo/index.xml",
+    "https://fc2.com/feed.xml",
+    "https://fcdn.example.com/rss.xml",
+  ]) {
+    assert.ok(validateTargetUrl(ok).hostname.length > 0, `expected allow for ${ok}`);
+  }
   for (const bad of [
     "http://localhost:8080/feed",
     "http://127.0.0.1/feed",
@@ -303,9 +310,93 @@ test("validateTargetUrl blocks SSRF targets and permits public HTTPS feeds", () 
     "http://10.0.0.5/internal.xml",
     "http://192.168.1.1/feed",
     "http://[::1]/feed",
+    "http://[::ffff:127.0.0.1]/feed",
+    "http://[::ffff:7f00:1]/feed",
+    "http://[fc00::1]/feed",
+    "http://[fd12::1]/feed",
+    "http://[fe80::1]/feed",
     "file:///etc/passwd",
     "https://user:pass@example.com/feed",
   ]) {
     assert.throws(() => validateTargetUrl(bad), `expected block for ${bad}`);
   }
+});
+
+test("worker serves ASSETS for non-proxy routes and 404 without binding", async () => {
+  const req = new Request("https://feeddd.example.com/");
+  const withoutAssets = await worker.fetch(req);
+  assert.equal(withoutAssets.status, 404);
+
+  const withAssets = await worker.fetch(req, {
+    ASSETS: {
+      async fetch() {
+        return new Response("<html>feeddd</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      },
+    },
+  });
+  assert.equal(withAssets.status, 200);
+  assert.equal(await withAssets.text(), "<html>feeddd</html>");
+});
+
+test("refreshAll runs with bounded concurrency and persist prunes old unpinned articles", async () => {
+  const storage = createMemoryStorage();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const makeRss = (count, tag) => `<?xml version="1.0"?><rss version="2.0"><channel><title>${tag}</title><link>https://${tag}.example</link>${Array.from(
+    { length: count },
+    (_, i) =>
+      `<item><guid>${tag}-${i}</guid><title>${tag} ${i}</title><link>https://${tag}.example/${i}</link><pubDate>${new Date(
+        Date.UTC(2026, 11, 31, 0, i),
+      ).toUTCString()}</pubDate><description><![CDATA[<p>Body ${i}</p>]]></description></item>`,
+  ).join("")}</channel></rss>`;
+
+  const fetcher = {
+    async get(url) {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      try {
+        if (url.includes("fail.example")) return { status: 500, url, headers: {}, body: "" };
+        const tag = url.includes("a.example") ? "a" : url.includes("b.example") ? "b" : "c";
+        return { status: 200, url, headers: {}, body: makeRss(tag === "a" ? 5 : 1, tag) };
+      } finally {
+        inFlight--;
+      }
+    },
+  };
+
+  const store = createFeedddStore({
+    storage,
+    fetcher,
+    maxArticlesPerFeed: 2,
+    refreshConcurrency: 3,
+  });
+  await store.init();
+  await store.importOpml(
+    `<opml version="2.0"><head><title>t</title></head><body>
+      <outline text="A" xmlUrl="https://a.example/feed"/>
+      <outline text="B" xmlUrl="https://b.example/feed"/>
+      <outline text="C" xmlUrl="https://c.example/feed"/>
+      <outline text="F" xmlUrl="https://fail.example/feed"/>
+    </body></opml>`,
+  );
+
+  const summary = await store.refreshAll();
+  assert.equal(summary.errorCount, 1);
+  assert.ok(maxInFlight >= 2, `expected concurrent refreshes, saw maxInFlight=${maxInFlight}`);
+
+  // Pin oldest article from feed A and re-persist; it must survive pruning while unpinned older ones drop.
+  const feedA = store.getSnapshot().feeds.find((f) => f.url.includes("a.example"));
+  const oldestA = store.queryArticles({ feedId: feedA.id, sortOrder: "oldest" })[0];
+  await store.toggleStar(oldestA.id);
+
+  const persisted = JSON.parse(await storage.getItem("feeddd:store:v1"));
+  const persistedA = persisted.articles.filter((a) => a.feedId === feedA.id);
+  assert.equal(persistedA.length, 3); // 2 newest unpinned + 1 pinned oldest
+  assert.ok(persistedA.some((a) => a.id === oldestA.id));
+  assert.ok(persistedA.every((a) => a.contentHtml === undefined));
 });
