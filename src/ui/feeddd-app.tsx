@@ -6,6 +6,7 @@ import {
   READER_THEMES,
   type ReaderPrefs,
   type SmartView,
+  type StarterFeed,
 } from "../core/index.ts";
 import { ArticleList } from "./article-list.tsx";
 import { PillButton } from "./components.tsx";
@@ -31,7 +32,11 @@ const MOBILE_TABS: Array<{
   { id: "search", title: "搜索", symbol: "magnifyingglass", selectedSymbol: "magnifyingglass" },
 ];
 
-export function FeedddApp(props: { store: FeedddStore }) {
+export function FeedddApp(props: {
+  store: FeedddStore;
+  starterPack?: StarterFeed[];
+  autoRefreshOnEmpty?: boolean;
+}) {
   const snapshot = signal(props.store.getSnapshot());
   const activeView = signal<SmartView | null>("unread");
   const activeFolderId = signal<string | null>(null);
@@ -43,10 +48,36 @@ export function FeedddApp(props: { store: FeedddStore }) {
   const savedSubView = signal<"starred" | "read_later" | "highlights">("starred");
   const modal = signal<ModalKind>("none");
   const fetchingFullTextId = signal<string | null>(null);
+  const fullTextError = signal<string | null>(null);
+  const refreshNotice = signal<string | null>(null);
+
+  async function runRefresh() {
+    refreshNotice.set(null);
+    try {
+      const summary = await props.store.refreshAll();
+      if (summary.errorCount > 0) {
+        refreshNotice.set(
+          `刷新完成：新增 ${summary.totalAdded} 篇，${summary.errorCount} 个订阅源异常，可点击重试。`,
+        );
+      } else if (summary.totalAdded > 0) {
+        refreshNotice.set(`已更新 ${summary.totalAdded} 篇新文章。`);
+      }
+    } catch (error) {
+      refreshNotice.set(error instanceof Error ? error.message : "刷新失败，请检查网络后重试");
+    }
+  }
 
   effect(() => {
     const unsubscribe = props.store.subscribe((next) => snapshot.set(next));
-    void props.store.init();
+    void (async () => {
+      await props.store.init(
+        props.starterPack ? { starterPack: props.starterPack } : undefined,
+      );
+      const snap = props.store.getSnapshot();
+      if (props.autoRefreshOnEmpty && snap.articles.length === 0 && snap.feeds.length > 0) {
+        await runRefresh();
+      }
+    })();
     return unsubscribe;
   });
 
@@ -201,6 +232,7 @@ export function FeedddApp(props: { store: FeedddStore }) {
 
   function openArticle(id: string) {
     hapticTap();
+    fullTextError.set(null);
     selectedArticleId.set(id);
     if (layout() === "mobile") {
       mobileScreen.set("reader");
@@ -244,9 +276,12 @@ export function FeedddApp(props: { store: FeedddStore }) {
   async function fetchFullText() {
     const id = selectedArticleId();
     if (!id || fetchingFullTextId()) return;
+    fullTextError.set(null);
     fetchingFullTextId.set(id);
     try {
       await props.store.fetchFullText(id);
+    } catch (error) {
+      fullTextError.set(error instanceof Error ? error.message : "全文提取失败，请稍后重试");
     } finally {
       fetchingFullTextId.set(null);
     }
@@ -293,7 +328,7 @@ export function FeedddApp(props: { store: FeedddStore }) {
       const a = selectedArticle();
       if (a) void openUrl(a.url);
     } else if (key === "r") {
-      void props.store.refreshAll();
+      void runRefresh();
     } else if (key === "A" && event.shift) {
       void markAllRead();
     } else if (key === "?") {
@@ -318,7 +353,7 @@ export function FeedddApp(props: { store: FeedddStore }) {
       onSelectFolder={selectFolder}
       onSelectFeed={selectFeed}
       onToggleMode={() => void toggleMode()}
-      onRefresh={() => void props.store.refreshAll()}
+      onRefresh={() => void runRefresh()}
       onOpenAddFeed={() => modal.set("add_feed")}
       onOpenOpml={() => modal.set("opml")}
       onOpenRules={() => modal.set("rules")}
@@ -373,6 +408,7 @@ export function FeedddApp(props: { store: FeedddStore }) {
         hasPrev={selectedIndex() > 0}
         hasNext={selectedIndex() >= 0 && selectedIndex() < articles().length - 1}
         isFetchingFullText={fetchingFullTextId() === a?.id}
+        fullTextError={fullTextError()}
         onBack={opts?.onBack}
         onPrev={() => stepArticle(-1)}
         onNext={() => stepArticle(1)}
@@ -440,6 +476,46 @@ export function FeedddApp(props: { store: FeedddStore }) {
       style={{ backgroundColor: palette().background }}
       onKeyDown={handleKeyDown}
     >
+      {snapshot().isRefreshing || refreshNotice() ? (
+        <View
+          role="status"
+          accessibilityLiveRegion="polite"
+          class="flex-row items-center justify-between gap-2 border-b px-4 py-1.5"
+          style={{
+            backgroundColor: snapshot().isRefreshing
+              ? palette().accentSoft
+              : palette().surface,
+            borderColor: palette().border,
+          }}
+        >
+          <Text
+            class="text-xs font-medium"
+            style={{
+              color: snapshot().isRefreshing ? palette().accent : palette().mutedForeground,
+            }}
+          >
+            {snapshot().isRefreshing ? "正在同步订阅源…" : refreshNotice()}
+          </Text>
+          {!snapshot().isRefreshing && refreshNotice() ? (
+            <View class="flex-row items-center gap-1">
+              <PillButton
+                label="重试"
+                onPress={() => void runRefresh()}
+                palette={palette()}
+                variant="ghost"
+                compact
+              />
+              <PillButton
+                label="忽略"
+                onPress={() => refreshNotice.set(null)}
+                palette={palette()}
+                variant="ghost"
+                compact
+              />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       {layout() === "desktop" ? (
         <View class="flex-1 flex-row">
           {sidebarNode(false)}

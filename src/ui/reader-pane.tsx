@@ -27,6 +27,7 @@ export function ReaderPane(props: {
   hasPrev: boolean;
   hasNext: boolean;
   isFetchingFullText: boolean;
+  fullTextError?: string | null;
   onBack?: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -286,7 +287,43 @@ export function ReaderPane(props: {
                     预计 {props.article.readTimeMinutes} 分钟
                   </Text>
                 ) : null}
+                <Text
+                  class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: props.article.fullTextBlocks?.length
+                      ? props.palette.accentSoft
+                      : props.palette.surface,
+                    color: props.article.fullTextBlocks?.length
+                      ? props.palette.accent
+                      : props.palette.mutedForeground,
+                    borderColor: props.palette.border,
+                  }}
+                >
+                  {props.article.fullTextBlocks?.length ? "已抓全文" : "源摘要"}
+                </Text>
               </View>
+
+              {props.fullTextError ? (
+                <View
+                  role="alert"
+                  class="flex-row flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
+                  style={{
+                    backgroundColor: "rgba(220, 38, 38, 0.08)",
+                    borderColor: "rgba(220, 38, 38, 0.28)",
+                  }}
+                >
+                  <Text class="flex-1 text-xs" style={{ color: "#DC2626" }}>
+                    全文提取失败：{props.fullTextError}
+                  </Text>
+                  <PillButton
+                    label="重试全文"
+                    onPress={props.onFetchFullText}
+                    palette={props.palette}
+                    variant="danger"
+                    compact
+                  />
+                </View>
+              ) : null}
 
               <Text
                 class="font-bold leading-tight tracking-[-0.02em]"
