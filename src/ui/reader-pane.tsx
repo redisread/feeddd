@@ -73,7 +73,7 @@ export function ReaderPane(props: {
   }
 
   return (
-    <View class="flex-1" style={{ backgroundColor: props.palette.background }}>
+    <View class="w-full min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: props.palette.background }}>
       {/* Top reader toolbar */}
       <View
         class="flex-row flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"

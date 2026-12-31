@@ -32,20 +32,24 @@ export function ArticleList(props: {
 
   return (
     <View
-      class={props.fullWidth ? "flex-1" : "w-[330px] border-r"}
+      class={
+        props.fullWidth
+          ? "w-full min-w-0 flex-1 overflow-hidden"
+          : "w-[330px] shrink-0 overflow-hidden border-r"
+      }
       style={{
         backgroundColor: props.palette.background,
         borderColor: props.palette.border,
       }}
     >
       <View
-        class="gap-2.5 border-b px-4 py-3"
+        class="w-full min-w-0 gap-2.5 border-b px-4 py-3"
         style={{
           backgroundColor: props.palette.surface,
           borderColor: props.palette.border,
         }}
       >
-        <View class="flex-row items-center justify-between gap-2">
+        <View class="w-full min-w-0 flex-row items-center justify-between gap-2">
           <View class="min-w-0 flex-1 flex-row items-center gap-2">
             {props.onOpenMenu ? (
               <PillButton
@@ -56,7 +60,7 @@ export function ArticleList(props: {
               />
             ) : null}
             <Text
-              class="text-base font-bold"
+              class="min-w-0 flex-1 text-base font-bold"
               style={{
                 color: props.palette.foreground,
                 numberOfLines: 1,
@@ -66,7 +70,7 @@ export function ArticleList(props: {
               {props.title}
             </Text>
           </View>
-          <View class="flex-row items-center gap-1">
+          <View class="shrink-0 flex-row items-center gap-1">
             <PillButton
               label={props.sortOrder === "newest" ? "最新" : "最旧"}
               onPress={props.onToggleSort}
@@ -86,13 +90,13 @@ export function ArticleList(props: {
           </View>
         </View>
 
-        <View class="flex-row items-center gap-2">
+        <View class="w-full min-w-0 flex-row items-center gap-2">
           <Input
             accessibilityLabel="搜索文章"
             placeholder="搜索标题、摘要或订阅源…"
             value={props.searchQuery}
             onChange={(e) => props.onSearchChange(e.value)}
-            class="min-h-9 flex-1 rounded-full border px-3 text-sm"
+            class="min-h-9 min-w-0 flex-1 rounded-full border px-3 text-sm"
             style={{
               backgroundColor: props.palette.background,
               borderColor: props.palette.border,
@@ -100,14 +104,16 @@ export function ArticleList(props: {
             }}
           />
           {props.fullWidth ? (
-            <PillButton
-              label={props.mode === "inbox" ? "Inbox" : "River"}
-              accessibilityLabel="切换阅读模式"
-              onPress={props.onToggleMode}
-              palette={props.palette}
-              variant={props.mode === "river" ? "active" : "secondary"}
-              compact
-            />
+            <View class="shrink-0">
+              <PillButton
+                label={props.mode === "inbox" ? "Inbox" : "River"}
+                accessibilityLabel="切换阅读模式"
+                onPress={props.onToggleMode}
+                palette={props.palette}
+                variant={props.mode === "river" ? "active" : "secondary"}
+                compact
+              />
+            </View>
           ) : null}
         </View>
       </View>
@@ -126,10 +132,10 @@ export function ArticleList(props: {
         />
       ) : (
         <Scroll
-          class="flex-1"
+          class="w-full min-w-0 flex-1"
           contentInset={{ bottom: props.bottomInset ?? 24 }}
         >
-          <View class="gap-0">
+          <View class="w-full min-w-0 gap-0">
             <Each of={props.articles} key={(article) => article.id}>
               {(article) => {
                 const selected = () => props.selectedArticleId === article().id;
@@ -141,7 +147,7 @@ export function ArticleList(props: {
                     accessibilityLabel={article().title}
                     accessibilityState={{ pressed: selected() }}
                     onPress={() => props.onSelectArticle(article().id)}
-                    class="gap-1.5 border-b px-4 py-3.5"
+                    class="w-full min-w-0 gap-1.5 overflow-hidden border-b px-4 py-3.5"
                     style={{
                       backgroundColor: selected()
                         ? props.palette.accentSoft
@@ -149,17 +155,17 @@ export function ArticleList(props: {
                       borderColor: props.palette.border,
                     }}
                   >
-                    <View class="flex-row items-center justify-between gap-2">
+                    <View class="w-full min-w-0 flex-row items-center justify-between gap-2">
                       <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                         {props.mode === "inbox" && !article().isRead ? (
                           <View
-                            class="h-2 w-2 rounded-full"
+                            class="h-2 w-2 shrink-0 rounded-full"
                             style={{ backgroundColor: props.palette.accent }}
                           />
                         ) : null}
                         {article().isHighlightedByRule ? (
                           <Text
-                            class="rounded px-1 py-0.5 text-[10px] font-semibold"
+                            class="shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold"
                             style={{
                               backgroundColor: props.palette.accentSoft,
                               color: props.palette.accent,
@@ -169,7 +175,7 @@ export function ArticleList(props: {
                           </Text>
                         ) : null}
                         <Text
-                          class="text-xs font-medium"
+                          class="min-w-0 flex-1 text-xs font-medium"
                           style={{
                             color: props.palette.mutedForeground,
                             numberOfLines: 1,
@@ -180,7 +186,7 @@ export function ArticleList(props: {
                         </Text>
                       </View>
                       <Text
-                        class="text-xs"
+                        class="shrink-0 text-xs"
                         style={{ color: props.palette.mutedForeground }}
                       >
                         {formatRelativeTime(article().publishedAt)}
@@ -189,7 +195,7 @@ export function ArticleList(props: {
                     </View>
 
                     <Text
-                      class="text-[15px] leading-snug"
+                      class="w-full min-w-0 text-[15px] leading-snug"
                       style={{
                         color: dimRead()
                           ? props.palette.mutedForeground
@@ -203,7 +209,7 @@ export function ArticleList(props: {
                     </Text>
 
                     <Text
-                      class="text-xs leading-relaxed"
+                      class="w-full min-w-0 text-xs leading-relaxed"
                       style={{
                         color: props.palette.mutedForeground,
                         numberOfLines: 2,
@@ -213,7 +219,7 @@ export function ArticleList(props: {
                       {article().summary}
                     </Text>
 
-                    <View class="flex-row items-center gap-1.5 pt-0.5">
+                    <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5 pt-0.5">
                       <PillButton
                         label={article().isStarred ? "已星标" : "星标"}
                         onPress={() => props.onToggleStar(article().id)}
