@@ -1,0 +1,8 @@
+.nsh/
+target/
+node_modules/
+dist/
+test-results/
+.DS_Store
+*.log
+.dev.vars
