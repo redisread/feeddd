@@ -1,5 +1,6 @@
 import { Image, openUrl, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Sheet } from "nsh/base";
+import { Haptics, Icon } from "nsh/mobile";
 import {
   type Article,
   type Feed,
@@ -12,7 +13,14 @@ import {
   type ThemePalette,
 } from "../core/index.ts";
 import { EmptyState, PillButton } from "./components.tsx";
-import { FONT_FAMILIES, FONT_LABELS, formatFullDate, HIGHLIGHT_COLORS } from "./format.ts";
+import {
+  FONT_FAMILIES,
+  FONT_LABELS,
+  formatFullDate,
+  HIGHLIGHT_COLORS,
+  isIOS,
+  isMobileOS,
+} from "./format.ts";
 
 const THEME_ORDER: ReaderTheme[] = ["paper", "sepia", "ink", "oled"];
 const FONT_ORDER: ReaderFontFamily[] = ["serif", "sans", "mono"];
@@ -44,6 +52,7 @@ export function ReaderPane(props: {
   }) => void;
   onRemoveHighlight: (id: string) => void;
   bottomInset?: number;
+  nativeNavigation?: boolean;
 }) {
   const showTypography = signal(false);
   const activeBlockId = signal<string | null>(null);
@@ -72,11 +81,43 @@ export function ReaderPane(props: {
     noteDraft.set("");
   }
 
+  const nativeAction = (
+    symbol: string,
+    label: string,
+    onPress: () => void,
+    disabled = false,
+    active = false,
+  ) => (
+    <View
+      role="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled, selected: active }}
+      onPress={() => {
+        if (!disabled) {
+          Haptics.selection();
+          onPress();
+        }
+      }}
+      class="h-9 w-9 items-center justify-center rounded-full"
+      style={{
+        opacity: disabled ? 0.4 : 1,
+        glassEffect: "regular interactive",
+        glassTintColor: active ? props.palette.accentSoft : props.palette.surface,
+        backdropFilter: "blur(18px)",
+      }}
+    >
+      <Text style={{ color: active ? props.palette.accent : props.palette.foreground }}>
+        <Icon symbol={symbol} />
+      </Text>
+    </View>
+  );
+
   return (
-    <View class="w-full min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: props.palette.background }}>
-      {/* Top reader toolbar */}
-      <View
-        class="flex-row flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
+    <View class="relative w-full min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: props.palette.background }}>
+      {/* Desktop and Web keep a fallback toolbar. iOS uses the native NavPage bar. */}
+      {!props.nativeNavigation || !isIOS ? (
+        <View
+          class="flex-row flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
         style={{
           backgroundColor: props.palette.surface,
           borderColor: props.palette.border,
@@ -150,10 +191,11 @@ export function ReaderPane(props: {
             compact
           />
         </View>
-      </View>
+        </View>
+      ) : null}
 
       {/* Collapsible Typography & Theme bar */}
-      {showTypography() ? (
+      {showTypography() && (!props.nativeNavigation || !isMobileOS) ? (
         <View
           class="gap-3 border-b px-4 py-3"
           style={{
@@ -617,6 +659,117 @@ export function ReaderPane(props: {
           </View>
         </Scroll>
       )}
+
+      {props.nativeNavigation && isMobileOS && props.article ? (
+        <View
+          class="absolute bottom-4 left-0 right-0 flex-row items-center justify-center gap-1.5"
+        >
+          <View
+            class="flex-row items-center gap-1.5 rounded-full p-1.5"
+            style={{
+              glassEffect: "regular interactive",
+              glassTintColor: props.palette.surface,
+              backdropFilter: "blur(22px)",
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.16)",
+            }}
+          >
+            {nativeAction("chevron.left", "上一篇", props.onPrev, !props.hasPrev)}
+            {nativeAction("chevron.right", "下一篇", props.onNext, !props.hasNext)}
+            {nativeAction(
+              props.article.isStarred ? "star.fill" : "star",
+              props.article.isStarred ? "取消星标" : "星标",
+              props.onToggleStar,
+              false,
+              props.article.isStarred,
+            )}
+            {nativeAction(
+              props.article.isReadLater ? "clock.fill" : "clock",
+              props.article.isReadLater ? "移出稍后读" : "稍后读",
+              props.onToggleReadLater,
+              false,
+              props.article.isReadLater,
+            )}
+            {nativeAction(
+              "doc.text.magnifyingglass",
+              props.article.fullTextBlocks ? "已抓全文" : "一键提取全文",
+              props.onFetchFullText,
+              props.isFetchingFullText,
+              Boolean(props.article.fullTextBlocks),
+            )}
+            {nativeAction("textformat.size", "排版与主题设置", () => showTypography.set(true))}
+          </View>
+        </View>
+      ) : null}
+
+      {props.nativeNavigation && isMobileOS ? (
+        <Sheet
+          open={showTypography()}
+          onOpenChange={({ open }) => showTypography.set(open)}
+          detents={["medium", "large"]}
+          defaultDetent="medium"
+          closeOnSwipe={true}
+          grabber={true}
+          accessibilityLabel="排版与主题设置"
+          popupStyle={{ backgroundColor: props.palette.surface }}
+        >
+          <View class="gap-4 p-5">
+            <Text class="text-lg font-bold" style={{ color: props.palette.foreground }}>
+              排版与主题设置
+            </Text>
+            <View class="gap-2">
+              <Text class="text-xs font-semibold" style={{ color: props.palette.mutedForeground }}>
+                阅读主题
+              </Text>
+              <View class="flex-row flex-wrap gap-1.5">
+                <Each of={THEME_ORDER} key={(id) => id}>
+                  {(themeId) => {
+                    const theme = READER_THEMES[themeId()];
+                    return (
+                      <PillButton
+                        label={theme.label}
+                        onPress={() => props.onUpdatePrefs({ theme: themeId() })}
+                        palette={props.palette}
+                        variant={props.prefs.theme === themeId() ? "active" : "secondary"}
+                        compact
+                      />
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+            <View class="gap-2">
+              <Text class="text-xs font-semibold" style={{ color: props.palette.mutedForeground }}>
+                字体与字号
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Each of={FONT_ORDER} key={(id) => id}>
+                  {(font) => (
+                    <PillButton
+                      label={FONT_LABELS[font()]}
+                      onPress={() => props.onUpdatePrefs({ fontFamily: font() })}
+                      palette={props.palette}
+                      variant={props.prefs.fontFamily === font() ? "active" : "secondary"}
+                      compact
+                    />
+                  )}
+                </Each>
+                <PillButton
+                  label="A-"
+                  onPress={() => props.onUpdatePrefs({ fontSize: Math.max(14, props.prefs.fontSize - 1) })}
+                  palette={props.palette}
+                  compact
+                />
+                <PillButton
+                  label="A+"
+                  onPress={() => props.onUpdatePrefs({ fontSize: Math.min(24, props.prefs.fontSize + 1) })}
+                  palette={props.palette}
+                  compact
+                />
+              </View>
+            </View>
+          </View>
+        </Sheet>
+      ) : null}
     </View>
   );
 }

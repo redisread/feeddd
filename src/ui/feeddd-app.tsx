@@ -1,4 +1,14 @@
-import { effect, openUrl, setColorScheme, setTheme, signal, Text, View, windowSize } from "nsh";
+import {
+  effect,
+  openUrl,
+  setColorScheme,
+  setTheme,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
 import { BackHandler, Haptics, Icon, TabBar } from "nsh/mobile";
 import {
   type FeedddStore,
@@ -10,7 +20,7 @@ import {
 } from "../core/index.ts";
 import { ArticleList } from "./article-list.tsx";
 import { PillButton } from "./components.tsx";
-import { isAndroid, isIOS, isMobileOS } from "./format.ts";
+import { isIOS, isMobileOS, isWeb } from "./format.ts";
 import { HighlightsView } from "./highlights-view.tsx";
 import { AddFeedModal, OpmlModal, RulesModal } from "./modals.tsx";
 import { ReaderPane } from "./reader-pane.tsx";
@@ -19,6 +29,9 @@ import { SMART_VIEWS, Sidebar } from "./sidebar.tsx";
 
 type ModalKind = "none" | "add_feed" | "opml" | "rules" | "shortcuts" | "drawer";
 type MobileTab = "today" | "feeds" | "saved" | "search";
+type MobileRoute =
+  | { type: "tab"; tab: MobileTab }
+  | { type: "reader"; articleId: string };
 
 const MOBILE_TABS: Array<{
   id: MobileTab;
@@ -44,12 +57,13 @@ export function FeedddApp(props: {
   const selectedArticleId = signal<string | null>(null);
   const searchQuery = signal("");
   const mobileTab = signal<MobileTab>("today");
-  const mobileScreen = signal<"list" | "reader">("list");
+  const mobileNav = createNavStack<MobileRoute>([{ type: "tab", tab: "today" }]);
   const savedSubView = signal<"starred" | "read_later" | "highlights">("starred");
   const modal = signal<ModalKind>("none");
   const fetchingFullTextId = signal<string | null>(null);
   const fullTextError = signal<string | null>(null);
   const refreshNotice = signal<string | null>(null);
+  const storeReady = signal(false);
 
   async function runRefresh() {
     refreshNotice.set(null);
@@ -73,9 +87,10 @@ export function FeedddApp(props: {
       await props.store.init(
         props.starterPack ? { starterPack: props.starterPack } : undefined,
       );
+      storeReady.set(true);
       const snap = props.store.getSnapshot();
       if (props.autoRefreshOnEmpty && snap.articles.length === 0 && snap.feeds.length > 0) {
-        await runRefresh();
+        void runRefresh();
       }
     })();
     return unsubscribe;
@@ -98,16 +113,12 @@ export function FeedddApp(props: {
     setTheme({ cssVars: { light: vars, dark: vars } });
   });
 
-  // Android back button pops reader or modal before exiting app.
+  // Native NavStack owns reader back gestures. Keep modal dismissal ahead of app exit.
   effect(() => {
-    if (!isAndroid) return;
+    if (!isMobileOS) return;
     return BackHandler.on("press", () => {
       if (modal() !== "none") {
         modal.set("none");
-        return true;
-      }
-      if (mobileScreen() === "reader") {
-        mobileScreen.set("list");
         return true;
       }
       return false;
@@ -201,7 +212,7 @@ export function FeedddApp(props: {
       } else {
         mobileTab.set("today");
       }
-      mobileScreen.set("list");
+      mobileNav.setRoutes([{ type: "tab", tab: mobileTab() }]);
     }
     if (modal() === "drawer") modal.set("none");
   }
@@ -213,7 +224,7 @@ export function FeedddApp(props: {
     activeView.set(null);
     if (layout() === "mobile") {
       mobileTab.set("today");
-      mobileScreen.set("list");
+      mobileNav.setRoutes([{ type: "tab", tab: "today" }]);
     }
     if (modal() === "drawer") modal.set("none");
   }
@@ -225,7 +236,7 @@ export function FeedddApp(props: {
     activeView.set(null);
     if (layout() === "mobile") {
       mobileTab.set("today");
-      mobileScreen.set("list");
+      mobileNav.setRoutes([{ type: "tab", tab: "today" }]);
     }
     if (modal() === "drawer") modal.set("none");
   }
@@ -235,7 +246,10 @@ export function FeedddApp(props: {
     fullTextError.set(null);
     selectedArticleId.set(id);
     if (layout() === "mobile") {
-      mobileScreen.set("reader");
+      const top = mobileNav.routes()[mobileNav.routes().length - 1];
+      const nextRoute = { type: "reader" as const, articleId: id };
+      if (top?.type === "reader") mobileNav.replace(nextRoute);
+      else mobileNav.push(nextRoute);
     }
     const prefs = snapshot().prefs;
     if (prefs.mode === "inbox" && prefs.autoMarkReadOnOpen) {
@@ -305,8 +319,8 @@ export function FeedddApp(props: {
     if (key === "Escape") {
       if (modal() !== "none") {
         modal.set("none");
-      } else if (layout() === "mobile" && mobileScreen() === "reader") {
-        mobileScreen.set("list");
+      } else if (layout() === "mobile" && mobileNav.routes().length > 1) {
+        mobileNav.pop();
       }
       return;
     }
@@ -362,7 +376,12 @@ export function FeedddApp(props: {
     />
   );
 
-  const listNode = (opts?: { fullWidth?: boolean; onOpenMenu?: () => void; bottomInset?: number }) => (
+  const listNode = (opts?: {
+    fullWidth?: boolean;
+    onOpenMenu?: () => void;
+    bottomInset?: number;
+    mobileNative?: boolean;
+  }) => (
     <ArticleList
       title={currentTitle()}
       palette={palette()}
@@ -377,6 +396,8 @@ export function FeedddApp(props: {
       onToggleMode={() => void toggleMode()}
       onToggleSort={() => void toggleSort()}
       onMarkAllRead={() => void markAllRead()}
+      onRefresh={() => void runRefresh()}
+      refreshing={snapshot().isRefreshing}
       onSelectArticle={openArticle}
       onToggleStar={(id) => {
         hapticTap();
@@ -393,10 +414,15 @@ export function FeedddApp(props: {
       onOpenMenu={opts?.onOpenMenu}
       fullWidth={opts?.fullWidth}
       bottomInset={opts?.bottomInset}
+      mobileNative={opts?.mobileNative}
     />
   );
 
-  const readerNode = (opts?: { onBack?: () => void; bottomInset?: number }) => {
+  const readerNode = (opts?: {
+    onBack?: () => void;
+    bottomInset?: number;
+    nativeNavigation?: boolean;
+  }) => {
     const a = selectedArticle();
     return (
       <ReaderPane
@@ -435,6 +461,7 @@ export function FeedddApp(props: {
         onAddHighlight={(input) => void addHighlight(input)}
         onRemoveHighlight={(id) => void props.store.removeHighlight(id)}
         bottomInset={opts?.bottomInset}
+        nativeNavigation={opts?.nativeNavigation}
       />
     );
   };
@@ -462,7 +489,7 @@ export function FeedddApp(props: {
   const onMobileTabSelect = (tab: MobileTab) => {
     hapticTap();
     mobileTab.set(tab);
-    mobileScreen.set("list");
+    mobileNav.setRoutes([{ type: "tab", tab }]);
     if (tab === "today") {
       activeFolderId.set(null);
       activeFeedId.set(null);
@@ -470,9 +497,228 @@ export function FeedddApp(props: {
     }
   };
 
+  const mobileNative = isMobileOS;
+  const mobilePageTitle = (tab: MobileTab) =>
+    tab === "feeds" ? "订阅" : tab === "search" ? "搜索" : currentTitle();
+
+  const mobileTabPage = (tab: MobileTab) => {
+    const nativeList = !isWeb;
+    const headerItems = [
+      {
+        key: "mode",
+        symbol: snapshot().prefs.mode === "inbox" ? "rectangle.stack" : "water.waves",
+        label: "切换阅读模式",
+        onPress: () => void toggleMode(),
+      },
+      {
+        key: "refresh",
+        symbol: "arrow.clockwise",
+        label: "刷新",
+        onPress: () => void runRefresh(),
+      },
+      {
+        key: "mark-read",
+        symbol: "checkmark.circle",
+        label: "全部已读",
+        onPress: () => void markAllRead(),
+      },
+    ];
+
+    let content: ReturnType<typeof View>;
+    if (tab === "feeds") {
+      content = sidebarNode(true);
+    } else if (tab === "saved") {
+      content = (
+        <View class="w-full min-w-0 flex-1 overflow-hidden">
+          <View
+            class="w-full min-w-0 flex-row items-center gap-1.5 border-b px-4 py-2.5"
+            style={{
+              backgroundColor: palette().surface,
+              borderColor: palette().border,
+            }}
+          >
+            <PillButton
+              label="星标"
+              onPress={() => savedSubView.set("starred")}
+              palette={palette()}
+              variant={savedSubView() === "starred" ? "active" : "secondary"}
+              compact
+            />
+            <PillButton
+              label="稍后读"
+              onPress={() => savedSubView.set("read_later")}
+              palette={palette()}
+              variant={savedSubView() === "read_later" ? "active" : "secondary"}
+              compact
+            />
+            <PillButton
+              label="高亮"
+              onPress={() => savedSubView.set("highlights")}
+              palette={palette()}
+              variant={savedSubView() === "highlights" ? "active" : "secondary"}
+              compact
+            />
+          </View>
+          {savedSubView() === "highlights"
+            ? highlightsNode(isIOS ? 96 : 24)
+            : listNode({
+                fullWidth: true,
+                bottomInset: isIOS ? 96 : 24,
+                mobileNative: nativeList,
+              })}
+        </View>
+      );
+    } else {
+      const list = listNode({
+        fullWidth: true,
+        bottomInset: isIOS ? 96 : 24,
+        mobileNative: nativeList && tab !== "search",
+      });
+      content = (
+        <View class="w-full min-w-0 flex-1 overflow-hidden">
+          {tab === "today" && !isMobileOS ? (
+            <View class="w-full min-w-0 flex-row justify-end px-4 py-1.5">
+              <PillButton
+                label={snapshot().prefs.mode === "inbox" ? "Inbox" : "River"}
+                accessibilityLabel="切换阅读模式"
+                onPress={() => void toggleMode()}
+                palette={palette()}
+                variant={snapshot().prefs.mode === "river" ? "active" : "ghost"}
+                compact
+              />
+            </View>
+          ) : null}
+          {list}
+        </View>
+      );
+    }
+
+    return (
+      <NavPage
+        title={mobilePageTitle(tab)}
+        headerLargeTitle={true}
+        headerTransparent={true}
+        headerBackgroundOnScroll={true}
+        headerShadowVisible={false}
+        headerRight={
+          tab === "search" ? undefined : (
+            <PillButton
+              label={snapshot().prefs.mode === "inbox" ? "Inbox" : "River"}
+              accessibilityLabel="切换阅读模式"
+              onPress={() => void toggleMode()}
+              palette={palette()}
+              variant={snapshot().prefs.mode === "river" ? "active" : "ghost"}
+              compact
+            />
+          )
+        }
+        ios={{ headerRightItems: tab === "search" ? [] : headerItems }}
+      >
+        {content}
+      </NavPage>
+    );
+  };
+
+  const mobilePage = (route: MobileRoute) => {
+    if (route.type === "reader") {
+      const article = props.store.getArticle(route.articleId);
+      return (
+        <NavPage
+          title={article?.title ?? "阅读文章"}
+          hidesBottomBarWhenPushed={true}
+          popOnSwipe={true}
+          ios={{
+            headerRightItems: [
+              {
+                key: "full-text",
+                symbol: "doc.text.magnifyingglass",
+                label: "提取全文",
+                onPress: () => void fetchFullText(),
+              },
+              {
+                key: "star",
+                symbol: article?.isStarred ? "star.fill" : "star",
+                label: article?.isStarred ? "取消星标" : "星标",
+                onPress: () => {
+                  if (article) void props.store.toggleStar(article.id);
+                },
+              },
+              {
+                key: "open",
+                symbol: "safari",
+                label: "打开原文",
+                onPress: () => {
+                  if (article) void openUrl(article.url);
+                },
+              },
+            ],
+          }}
+        >
+          {readerNode({
+            onBack: () => mobileNav.pop(),
+            bottomInset: isIOS ? 96 : 32,
+            nativeNavigation: mobileNative,
+          })}
+        </NavPage>
+      );
+    }
+    return mobileTabPage(route.tab);
+  };
+
+  const MobileRoutePage = (routeProps: { route: MobileRoute }) => {
+    // NavStack keeps pages mounted, so subscribe this page directly to store updates.
+    void snapshot();
+    return mobilePage(routeProps.route);
+  };
+
+  const legacyMobileContent = () => {
+    if (mobileNav.routes().length > 1) {
+      return readerNode({ onBack: () => mobileNav.pop(), bottomInset: 32 });
+    }
+    if (mobileTab() === "feeds") return sidebarNode(true);
+    if (mobileTab() === "saved") {
+      return (
+        <View class="w-full min-w-0 flex-1 overflow-hidden">
+          <View
+            class="w-full min-w-0 flex-row items-center gap-1.5 border-b px-4 py-2.5"
+            style={{ backgroundColor: palette().surface, borderColor: palette().border }}
+          >
+            <PillButton
+              label="星标"
+              onPress={() => savedSubView.set("starred")}
+              palette={palette()}
+              variant={savedSubView() === "starred" ? "active" : "secondary"}
+              compact
+            />
+            <PillButton
+              label="稍后读"
+              onPress={() => savedSubView.set("read_later")}
+              palette={palette()}
+              variant={savedSubView() === "read_later" ? "active" : "secondary"}
+              compact
+            />
+            <PillButton
+              label="高亮"
+              onPress={() => savedSubView.set("highlights")}
+              palette={palette()}
+              variant={savedSubView() === "highlights" ? "active" : "secondary"}
+              compact
+            />
+          </View>
+          {savedSubView() === "highlights"
+            ? highlightsNode(24)
+            : listNode({ fullWidth: true, bottomInset: 24, mobileNative: false })}
+        </View>
+      );
+    }
+    return listNode({ fullWidth: true, bottomInset: 24, mobileNative: false });
+  };
+
   return (
     <View
-      class="w-full min-w-0 flex-1 overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
+      class={`w-full min-w-0 flex-1 overflow-hidden ${
+        isMobileOS ? "" : "pt-[env(safe-area-inset-top)]"
+      } pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]`}
       style={{ backgroundColor: palette().background }}
       onKeyDown={handleKeyDown}
     >
@@ -560,50 +806,24 @@ export function FeedddApp(props: {
       ) : (
         <View class="w-full min-w-0 flex-1 flex-col overflow-hidden">
           <View class="w-full min-w-0 flex-1 overflow-hidden">
-            {mobileScreen() === "reader" ? (
-              readerNode({
-                onBack: () => mobileScreen.set("list"),
-                bottomInset: isIOS ? 96 : 32,
-              })
-            ) : mobileTab() === "feeds" ? (
-              sidebarNode(true)
-            ) : mobileTab() === "saved" ? (
-              <View class="w-full min-w-0 flex-1 overflow-hidden">
-                <View
-                  class="w-full min-w-0 flex-row items-center gap-1.5 border-b px-4 py-2.5"
-                  style={{
-                    backgroundColor: palette().surface,
-                    borderColor: palette().border,
-                  }}
-                >
-                  <PillButton
-                    label="星标"
-                    onPress={() => savedSubView.set("starred")}
-                    palette={palette()}
-                    variant={savedSubView() === "starred" ? "active" : "secondary"}
-                    compact
-                  />
-                  <PillButton
-                    label="稍后读"
-                    onPress={() => savedSubView.set("read_later")}
-                    palette={palette()}
-                    variant={savedSubView() === "read_later" ? "active" : "secondary"}
-                    compact
-                  />
-                  <PillButton
-                    label="高亮"
-                    onPress={() => savedSubView.set("highlights")}
-                    palette={palette()}
-                    variant={savedSubView() === "highlights" ? "active" : "secondary"}
-                    compact
-                  />
-                </View>
-                {savedSubView() === "highlights"
-                  ? highlightsNode(isIOS ? 96 : 24)
-                  : listNode({ fullWidth: true, bottomInset: isIOS ? 96 : 24 })}
-              </View>
+            {isMobileOS && storeReady() ? (
+              <NavStack
+                state={mobileNav}
+                class="w-full min-w-0 flex-1 overflow-hidden"
+                testID="mobile-navigation"
+                onChange={({ routes }) => {
+                  const top = routes[routes.length - 1];
+                  if (top?.type === "tab") selectedArticleId.set(null);
+                }}
+              >
+                {(route) => <MobileRoutePage route={route} />}
+              </NavStack>
+            ) : !isMobileOS || storeReady() ? (
+              legacyMobileContent()
             ) : (
-              listNode({ fullWidth: true, bottomInset: isIOS ? 96 : 24 })
+              <View class="flex-1 items-center justify-center">
+                <Text style={{ color: palette().mutedForeground }}>正在准备文章…</Text>
+              </View>
             )}
           </View>
 
@@ -615,13 +835,13 @@ export function FeedddApp(props: {
                 selectedIcon: <Icon symbol={t.selectedSymbol} />,
               }))}
               selectedIndex={mobileTabIndex()}
-              hidden={mobileScreen() === "reader"}
+              hidden={mobileNav.routes().length > 1}
               onChange={({ index }) => {
                 const target = MOBILE_TABS[index];
                 if (target) onMobileTabSelect(target.id);
               }}
             />
-          ) : mobileScreen() !== "reader" ? (
+          ) : mobileNav.routes().length === 1 ? (
             <View
               class="w-full min-w-0 flex-row items-center justify-around overflow-hidden border-t px-2 py-2"
               style={{
@@ -677,6 +897,7 @@ export function FeedddApp(props: {
       {modal() === "add_feed" ? (
         <AddFeedModal
           palette={palette()}
+          sheet={isMobileOS}
           folders={snapshot().folders}
           onDiscover={(url) => props.store.discoverFeeds(url)}
           onAdd={async (input) => {
@@ -688,6 +909,7 @@ export function FeedddApp(props: {
       {modal() === "opml" ? (
         <OpmlModal
           palette={palette()}
+          sheet={isMobileOS}
           exportXml={props.store.exportOpml()}
           onImport={async (xml) => {
             const res = await props.store.importOpml(xml);
@@ -699,6 +921,7 @@ export function FeedddApp(props: {
       {modal() === "rules" ? (
         <RulesModal
           palette={palette()}
+          sheet={isMobileOS}
           rules={snapshot().rules}
           onAddRule={async (input) => {
             await props.store.addRule(input);
