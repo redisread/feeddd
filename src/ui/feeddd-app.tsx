@@ -87,11 +87,11 @@ export function FeedddApp(props: {
       await props.store.init(
         props.starterPack ? { starterPack: props.starterPack } : undefined,
       );
+      storeReady.set(true);
       const snap = props.store.getSnapshot();
       if (props.autoRefreshOnEmpty && snap.articles.length === 0 && snap.feeds.length > 0) {
-        await runRefresh();
+        void runRefresh();
       }
-      storeReady.set(true);
     })();
     return unsubscribe;
   });
@@ -576,7 +576,7 @@ export function FeedddApp(props: {
       });
       content = (
         <View class="w-full min-w-0 flex-1 overflow-hidden">
-          {tab === "today" ? (
+          {tab === "today" && !isMobileOS ? (
             <View class="w-full min-w-0 flex-row justify-end px-4 py-1.5">
               <PillButton
                 label={snapshot().prefs.mode === "inbox" ? "Inbox" : "River"}
@@ -600,6 +600,18 @@ export function FeedddApp(props: {
         headerTransparent={true}
         headerBackgroundOnScroll={true}
         headerShadowVisible={false}
+        headerRight={
+          tab === "search" ? undefined : (
+            <PillButton
+              label={snapshot().prefs.mode === "inbox" ? "Inbox" : "River"}
+              accessibilityLabel="切换阅读模式"
+              onPress={() => void toggleMode()}
+              palette={palette()}
+              variant={snapshot().prefs.mode === "river" ? "active" : "ghost"}
+              compact
+            />
+          )
+        }
         ios={{ headerRightItems: tab === "search" ? [] : headerItems }}
       >
         {content}
@@ -704,7 +716,9 @@ export function FeedddApp(props: {
 
   return (
     <View
-      class="w-full min-w-0 flex-1 overflow-hidden pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
+      class={`w-full min-w-0 flex-1 overflow-hidden ${
+        isMobileOS ? "" : "pt-[env(safe-area-inset-top)]"
+      } pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]`}
       style={{ backgroundColor: palette().background }}
       onKeyDown={handleKeyDown}
     >

@@ -36,7 +36,7 @@ test("opens article, shows source badge, handles full-text failure, switches mod
   expect(app.texts()).toContain("OLED");
   await app.press("Sepia");
 
-  await app.press("返回");
+  await app.back();
   await app.press("切换阅读模式");
   expect(app.texts()).toContain("River");
 });

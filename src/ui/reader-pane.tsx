@@ -86,11 +86,12 @@ export function ReaderPane(props: {
     label: string,
     onPress: () => void,
     disabled = false,
+    active = false,
   ) => (
     <View
       role="button"
       accessibilityLabel={label}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, selected: active }}
       onPress={() => {
         if (!disabled) {
           Haptics.selection();
@@ -99,14 +100,15 @@ export function ReaderPane(props: {
       }}
       class="h-9 w-9 items-center justify-center rounded-full"
       style={{
-        backgroundColor: "rgba(255,255,255,0.28)",
         opacity: disabled ? 0.4 : 1,
         glassEffect: "regular interactive",
-        glassTintColor: props.palette.surface,
+        glassTintColor: active ? props.palette.accentSoft : props.palette.surface,
         backdropFilter: "blur(18px)",
       }}
     >
-      <Icon symbol={symbol} />
+      <Text style={{ color: active ? props.palette.accent : props.palette.foreground }}>
+        <Icon symbol={symbol} />
+      </Text>
     </View>
   );
 
@@ -189,12 +191,6 @@ export function ReaderPane(props: {
             compact
           />
         </View>
-        </View>
-      ) : null}
-
-      {props.nativeNavigation && isIOS && props.onBack ? (
-        <View class="absolute left-3 top-2 z-10">
-          <PillButton label="返回" onPress={props.onBack} palette={props.palette} compact />
         </View>
       ) : null}
 
@@ -671,7 +667,6 @@ export function ReaderPane(props: {
           <View
             class="flex-row items-center gap-1.5 rounded-full p-1.5"
             style={{
-              backgroundColor: "rgba(255,255,255,0.18)",
               glassEffect: "regular interactive",
               glassTintColor: props.palette.surface,
               backdropFilter: "blur(22px)",
@@ -684,17 +679,22 @@ export function ReaderPane(props: {
               props.article.isStarred ? "star.fill" : "star",
               props.article.isStarred ? "取消星标" : "星标",
               props.onToggleStar,
+              false,
+              props.article.isStarred,
             )}
             {nativeAction(
               props.article.isReadLater ? "clock.fill" : "clock",
               props.article.isReadLater ? "移出稍后读" : "稍后读",
               props.onToggleReadLater,
+              false,
+              props.article.isReadLater,
             )}
             {nativeAction(
               "doc.text.magnifyingglass",
               props.article.fullTextBlocks ? "已抓全文" : "一键提取全文",
               props.onFetchFullText,
               props.isFetchingFullText,
+              Boolean(props.article.fullTextBlocks),
             )}
             {nativeAction("textformat.size", "排版与主题设置", () => showTypography.set(true))}
           </View>
