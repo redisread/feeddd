@@ -1,5 +1,5 @@
 import { Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Sheet } from "nsh/base";
 import type {
   DiscoveredFeed,
   FilterRule,
@@ -14,47 +14,72 @@ function ModalFrame(props: {
   title: string;
   palette: ThemePalette;
   onClose: () => void;
+  sheet?: boolean;
   children: Parameters<typeof View>[0]["children"];
 }) {
+  const panel = (
+    <View
+      class="w-full max-w-lg overflow-hidden rounded-2xl border"
+      style={{
+        backgroundColor: props.palette.surface,
+        borderColor: props.palette.border,
+        maxHeight: "86%",
+        boxShadow: "0 18px 48px rgba(0, 0, 0, 0.22)",
+      }}
+    >
+      <View
+        class="flex-row items-center justify-between border-b px-5 py-3.5"
+        style={{ borderColor: props.palette.border }}
+      >
+        <Text class="text-base font-bold" style={{ color: props.palette.foreground }}>
+          {props.title}
+        </Text>
+        <PillButton
+          label="关闭"
+          onPress={props.onClose}
+          palette={props.palette}
+          variant="ghost"
+          compact
+        />
+      </View>
+      <Scroll>
+        <View class="gap-4 p-5">{props.children}</View>
+      </Scroll>
+    </View>
+  );
+
+  if (props.sheet) {
+    return (
+      <Sheet
+        open={true}
+        detents={["medium", "large"]}
+        defaultDetent="medium"
+        closeOnSwipe={true}
+        grabber={true}
+        accessibilityLabel={props.title}
+        popupStyle={{ backgroundColor: props.palette.surface }}
+        onOpenChange={({ open }) => {
+          if (!open) props.onClose();
+        }}
+      >
+        {panel}
+      </Sheet>
+    );
+  }
+
   return (
     <View
       class="absolute inset-0 items-center justify-center p-4"
       style={{ backgroundColor: "rgba(0, 0, 0, 0.42)" }}
     >
-      <View
-        class="w-full max-w-lg overflow-hidden rounded-2xl border"
-        style={{
-          backgroundColor: props.palette.surface,
-          borderColor: props.palette.border,
-          maxHeight: "86%",
-          boxShadow: "0 18px 48px rgba(0, 0, 0, 0.22)",
-        }}
-      >
-        <View
-          class="flex-row items-center justify-between border-b px-5 py-3.5"
-          style={{ borderColor: props.palette.border }}
-        >
-          <Text class="text-base font-bold" style={{ color: props.palette.foreground }}>
-            {props.title}
-          </Text>
-          <PillButton
-            label="关闭"
-            onPress={props.onClose}
-            palette={props.palette}
-            variant="ghost"
-            compact
-          />
-        </View>
-        <Scroll>
-          <View class="gap-4 p-5">{props.children}</View>
-        </Scroll>
-      </View>
+      {panel}
     </View>
   );
 }
 
 export function AddFeedModal(props: {
   palette: ThemePalette;
+  sheet?: boolean;
   folders: Folder[];
   onDiscover: (url: string) => Promise<DiscoveredFeed[]>;
   onAdd: (input: { url: string; folderId: string | null; title?: string }) => Promise<void>;
@@ -104,7 +129,12 @@ export function AddFeedModal(props: {
   }
 
   return (
-    <ModalFrame title="添加订阅源" palette={props.palette} onClose={props.onClose}>
+    <ModalFrame
+      title="添加订阅源"
+      palette={props.palette}
+      onClose={props.onClose}
+      sheet={props.sheet}
+    >
       <View class="gap-2">
         <Text class="text-xs font-semibold" style={{ color: props.palette.mutedForeground }}>
           RSS / JSON Feed 地址或任意博客首页（支持自动发现）
@@ -243,6 +273,7 @@ export function AddFeedModal(props: {
 
 export function OpmlModal(props: {
   palette: ThemePalette;
+  sheet?: boolean;
   exportXml: string;
   onImport: (xml: string) => Promise<string>;
   onClose: () => void;
@@ -265,7 +296,12 @@ export function OpmlModal(props: {
   }
 
   return (
-    <ModalFrame title="OPML 2.0 导入与导出" palette={props.palette} onClose={props.onClose}>
+    <ModalFrame
+      title="OPML 2.0 导入与导出"
+      palette={props.palette}
+      onClose={props.onClose}
+      sheet={props.sheet}
+    >
       <View class="gap-2">
         <Text class="text-xs font-semibold" style={{ color: props.palette.mutedForeground }}>
           导入 OPML XML
@@ -331,6 +367,7 @@ const TARGET_OPTIONS: Array<{ id: FilterRuleTarget; label: string }> = [
 
 export function RulesModal(props: {
   palette: ThemePalette;
+  sheet?: boolean;
   rules: FilterRule[];
   onAddRule: (input: Omit<FilterRule, "id" | "createdAt">) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
@@ -358,7 +395,12 @@ export function RulesModal(props: {
   }
 
   return (
-    <ModalFrame title="静音与加权规则" palette={props.palette} onClose={props.onClose}>
+    <ModalFrame
+      title="静音与加权规则"
+      palette={props.palette}
+      onClose={props.onClose}
+      sheet={props.sheet}
+    >
       <View
         class="gap-2.5 rounded-xl border p-3.5"
         style={{
