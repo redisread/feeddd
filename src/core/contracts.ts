@@ -89,6 +89,12 @@ export interface KeyValueStorage {
 
 export type StoreListener = (snapshot: StoreSnapshot) => void;
 
+export interface UnreadCounts {
+  total: number;
+  byFeed: Record<string, number>;
+  byFolder: Record<string, number>;
+}
+
 export interface FeedddStore {
   getSnapshot(): StoreSnapshot;
   subscribe(listener: StoreListener): () => void;
@@ -96,9 +102,13 @@ export interface FeedddStore {
 
   // Queries
   queryArticles(filter?: ArticleFilter): Article[];
+  getFilteredArticles?(filter?: ArticleFilter): Article[];
   getArticle(id: string): Article | undefined;
   getFeed(id: string): Feed | undefined;
+  getFeedById?(id: string): Feed | undefined;
   getUnreadCount(scope?: { feedId?: string; folderId?: string | null }): number;
+  getUnreadCounts?(): UnreadCounts;
+  flushPersist?(): Promise<void>;
   getHighlightsForArticle(articleId: string): Highlight[];
   search(query: string, limit?: number): Article[];
 
