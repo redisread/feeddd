@@ -2,6 +2,11 @@
 
 A calm, fast, local-first RSS reader built with **NSH `0.12.0`** for iOS, Android, macOS desktop, and Web.
 
+## Documentation
+
+- [Architecture](docs/architecture.md) — runtime layers, data flows, persistence, security boundaries, and cross-platform capabilities.
+- [Tech stack & toolchain](docs/tech-stack.md) — frontend/client, Worker deployment, CI, local commands, and configuration reference.
+
 ## Highlights
 
 - **Dual reading modes**: Switch seamlessly between **Classic Inbox** (strict unread counts & batch mark-read) and **Calm River** (scroll-through reading without badge anxiety).
