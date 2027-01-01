@@ -285,6 +285,7 @@ test("FeedddStore supports discovery, conditional 304 refresh, highlights, searc
   assert.equal(refresh.status, "not_modified");
   assert.ok(refreshCount >= 2);
   assert.ok(seenHeaders.some((h) => h.headers["If-None-Match"] === '"v1"'));
+  await store.flushPersist?.();
 
   // Reload from same storage verifies persistence.
   const reloaded = createFeedddStore({ storage, fetcher });
@@ -292,6 +293,84 @@ test("FeedddStore supports discovery, conditional 304 refresh, highlights, searc
   assert.equal(reloaded.getSnapshot().feeds.length, 1);
   assert.equal(reloaded.getSnapshot().highlights.length, 1);
   assert.equal(reloaded.queryArticles({ view: "starred" }).length, 1);
+});
+
+test("FeedddStore coalesces optimistic writes and exposes indexed queries", async () => {
+  const backing = createMemoryStorage();
+  let writes = 0;
+  const storage = {
+    async getItem(key) {
+      return backing.getItem(key);
+    },
+    async setItem(key, value) {
+      writes++;
+      return backing.setItem(key, value);
+    },
+    async removeItem(key) {
+      return backing.removeItem(key);
+    },
+  };
+  const fetcher = {
+    async get(url) {
+      return { status: 200, url, headers: {}, body: SAMPLE_RSS };
+    },
+  };
+  const store = createFeedddStore({ storage, fetcher, persistDebounceMs: 1000 });
+  await store.init();
+  const feed = await store.addFeed({ url: "https://blog.example" });
+  const article = store.queryArticles()[0];
+  const writesAfterAdd = writes;
+
+  assert.equal(store.getFeedById?.(feed.id)?.id, feed.id);
+  assert.equal(store.getFilteredArticles?.({ view: "unread" }).length, 1);
+  assert.deepEqual(store.getUnreadCounts?.(), {
+    total: 1,
+    byFeed: { [feed.id]: 1 },
+    byFolder: {},
+  });
+
+  await Promise.all([
+    store.toggleStar(article.id),
+    store.toggleReadLater(article.id),
+    store.markRead(article.id),
+  ]);
+  assert.equal(writes, writesAfterAdd);
+  assert.equal(store.getUnreadCount(), 0);
+  await store.flushPersist?.();
+  assert.equal(writes, writesAfterAdd + 1);
+
+  const persisted = JSON.parse(await backing.getItem("feeddd:store:v1"));
+  assert.equal(persisted.articles[0].isStarred, true);
+  assert.equal(persisted.articles[0].isReadLater, true);
+  assert.equal(persisted.articles[0].isRead, true);
+});
+
+test("FeedddStore recovers persistence after a transient storage failure", async () => {
+  const backing = createMemoryStorage();
+  let failNextWrite = true;
+  const storage = {
+    getItem: (key) => backing.getItem(key),
+    async setItem(key, value) {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error("temporary storage failure");
+      }
+      return backing.setItem(key, value);
+    },
+    removeItem: (key) => backing.removeItem(key),
+  };
+  const store = createFeedddStore({
+    storage,
+    fetcher: { async get(url) { return { status: 200, url, headers: {}, body: SAMPLE_RSS }; } },
+  });
+
+  await store.init();
+  await assert.rejects(store.addFeed({ url: "https://blog.example" }), /temporary storage failure/);
+  await store.flushPersist?.();
+
+  const reloaded = createFeedddStore({ storage });
+  await reloaded.init();
+  assert.equal(reloaded.getSnapshot().feeds.length, 1);
 });
 
 test("validateTargetUrl blocks SSRF targets and permits public HTTPS feeds", () => {
@@ -393,6 +472,7 @@ test("refreshAll runs with bounded concurrency and persist prunes old unpinned a
   const feedA = store.getSnapshot().feeds.find((f) => f.url.includes("a.example"));
   const oldestA = store.queryArticles({ feedId: feedA.id, sortOrder: "oldest" })[0];
   await store.toggleStar(oldestA.id);
+  await store.flushPersist?.();
 
   const persisted = JSON.parse(await storage.getItem("feeddd:store:v1"));
   const persistedA = persisted.articles.filter((a) => a.feedId === feedA.id);

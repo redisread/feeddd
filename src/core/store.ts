@@ -40,6 +40,7 @@ export interface CreateFeedddStoreOptions {
   storageKey?: string;
   maxArticlesPerFeed?: number;
   refreshConcurrency?: number;
+  persistDebounceMs?: number;
 }
 
 function defaultIdGenerator(): (prefix: string) => string {
@@ -101,9 +102,32 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
   const storageKey = options.storageKey ?? STORAGE_KEY;
   const maxArticlesPerFeed = options.maxArticlesPerFeed ?? MAX_ARTICLES_PER_FEED;
   const refreshConcurrency = Math.max(1, options.refreshConcurrency ?? REFRESH_CONCURRENCY);
+  const persistDebounceMs = Math.max(0, options.persistDebounceMs ?? 350);
 
   let state: StoreSnapshot = createEmptySnapshot();
   const listeners = new Set<StoreListener>();
+  let persistTimer: ReturnType<typeof setTimeout> | undefined;
+  let persistQueued = false;
+  let persistVersion = 0;
+  let persistedVersion = 0;
+  let persistChain = Promise.resolve();
+  let persistError: unknown;
+
+  let indexedFeeds: Feed[] | undefined;
+  let indexedArticles: Article[] | undefined;
+  let indexedFeedById = new Map<string, Feed>();
+  let indexedArticleById = new Map<string, Article>();
+  const filteredCache = new Map<string, { feeds: Feed[]; articles: Article[]; highlights: Highlight[]; prefs: ReaderPrefs; day: number; result: Article[] }>();
+  const unreadCache = new Map<string, { feeds: Feed[]; articles: Article[]; result: number }>();
+  let unreadCountsCache: { feeds: Feed[]; articles: Article[]; result: { total: number; byFeed: Record<string, number>; byFolder: Record<string, number> } } | undefined;
+
+  const ensureIndexes = () => {
+    if (indexedFeeds === state.feeds && indexedArticles === state.articles) return;
+    indexedFeeds = state.feeds;
+    indexedArticles = state.articles;
+    indexedFeedById = new Map(state.feeds.map((feed) => [feed.id, feed]));
+    indexedArticleById = new Map(state.articles.map((article) => [article.id, article]));
+  };
 
   const emit = () => {
     const snap = cloneSnapshot(state);
@@ -136,13 +160,58 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
     return kept;
   };
 
-  const persist = async () => {
+  const writeSnapshot = async () => {
     const payload = JSON.stringify({
       ...state,
       articles: pruneArticlesForStorage(state.articles, state.highlights),
       isRefreshing: false,
     });
     await storage.setItem(storageKey, payload);
+  };
+
+  const persistNow = async () => {
+    if (persistTimer !== undefined) {
+      clearTimeout(persistTimer);
+      persistTimer = undefined;
+    }
+    persistQueued = false;
+    const version = persistVersion;
+    persistChain = persistChain.catch(() => undefined).then(async () => {
+      try {
+        await writeSnapshot();
+        persistedVersion = version;
+        persistError = undefined;
+      } catch (error) {
+        persistError = error;
+        throw error;
+      }
+    });
+    await persistChain;
+  };
+
+  const schedulePersist = () => {
+    persistQueued = true;
+    if (persistTimer !== undefined) clearTimeout(persistTimer);
+    if (persistDebounceMs === 0) {
+      persistTimer = undefined;
+      void persistNow().catch(() => undefined);
+      return;
+    }
+    persistTimer = setTimeout(() => {
+      persistTimer = undefined;
+      void persistNow().catch(() => undefined);
+    }, persistDebounceMs);
+  };
+
+  const markDirty = () => {
+    persistVersion++;
+    schedulePersist();
+  };
+
+  const flushPersist = async () => {
+    if (persistQueued || persistedVersion !== persistVersion || persistError !== undefined) await persistNow();
+    await persistChain;
+    if (persistError !== undefined) throw persistError;
   };
 
   const applyRulesToAll = () => {
@@ -239,7 +308,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
           f.id === feedId ? { ...f, lastFetchedAt: checkedAt, health: "ok", lastError: undefined, errorCount: 0 } : f,
         );
         if (emitAfter) {
-          await persist();
+          await persistNow();
           emit();
         }
         return { feedId, status: "not_modified", addedCount: 0 };
@@ -278,7 +347,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       );
 
       if (emitAfter) {
-        await persist();
+        await persistNow();
         emit();
       }
       return { feedId, status: "updated", addedCount };
@@ -296,7 +365,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
           : f,
       );
       if (emitAfter) {
-        await persist();
+        await persistNow();
         emit();
       }
       return { feedId, status: "error", addedCount: 0, error: message };
@@ -304,13 +373,27 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
   };
 
   const queryArticles = (filter: ArticleFilter = {}): Article[] => {
+    ensureIndexes();
     const view = filter.view ?? "all";
     const sortOrder = filter.sortOrder ?? state.prefs.sortOrder;
     const includeMuted = filter.includeMuted ?? false;
-    const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
+    const cacheKey = JSON.stringify({ ...filter, view, sortOrder, includeMuted });
+    const day = Math.floor(now() / DAY_MS);
+    const cached = filteredCache.get(cacheKey);
+    if (
+      cached &&
+      cached.feeds === state.feeds &&
+      cached.articles === state.articles &&
+      cached.highlights === state.highlights &&
+      cached.prefs === state.prefs &&
+      cached.day === day
+    ) {
+      return cached.result.slice();
+    }
+
+    const feedMap = indexedFeedById;
     const highlightedArticleIds = new Set(state.highlights.map((h) => h.articleId));
     const cutoffToday = now() - DAY_MS;
-
     let result = state.articles.filter((article) => {
       if (!includeMuted && article.isMuted && view !== "starred" && view !== "read_later" && view !== "highlights") {
         return false;
@@ -337,10 +420,20 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
     result.sort((a, b) =>
       sortOrder === "oldest" ? a.publishedAt - b.publishedAt : b.publishedAt - a.publishedAt,
     );
-    if (filter.limit && filter.limit > 0) {
-      result = result.slice(0, filter.limit);
+    if (filter.limit && filter.limit > 0) result = result.slice(0, filter.limit);
+    filteredCache.set(cacheKey, {
+      feeds: state.feeds,
+      articles: state.articles,
+      highlights: state.highlights,
+      prefs: state.prefs,
+      day,
+      result,
+    });
+    if (filteredCache.size > 128) {
+      const oldestKey = filteredCache.keys().next().value;
+      if (oldestKey !== undefined) filteredCache.delete(oldestKey);
     }
-    return result;
+    return result.slice();
   };
 
   const store: FeedddStore = {
@@ -393,7 +486,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
           createdAt,
         }));
         state.feeds = feeds;
-        await persist();
+        await persistNow();
       }
 
       emit();
@@ -402,15 +495,26 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
     queryArticles,
 
     getArticle(id) {
-      return state.articles.find((article) => article.id === id);
+      ensureIndexes();
+      return indexedArticleById.get(id);
     },
 
     getFeed(id) {
-      return state.feeds.find((feed) => feed.id === id);
+      ensureIndexes();
+      return indexedFeedById.get(id);
+    },
+
+    getFeedById(id) {
+      ensureIndexes();
+      return indexedFeedById.get(id);
     },
 
     getUnreadCount(scope) {
-      const feedMap = new Map(state.feeds.map((f) => [f.id, f]));
+      ensureIndexes();
+      const cacheKey = JSON.stringify(scope ?? {});
+      const cached = unreadCache.get(cacheKey);
+      if (cached && cached.feeds === state.feeds && cached.articles === state.articles) return cached.result;
+      const feedMap = indexedFeedById;
       let count = 0;
       for (const article of state.articles) {
         if (article.isRead || article.isMuted) continue;
@@ -421,8 +525,38 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         }
         count++;
       }
+      unreadCache.set(cacheKey, { feeds: state.feeds, articles: state.articles, result: count });
       return count;
     },
+
+    getUnreadCounts() {
+      ensureIndexes();
+      if (
+        unreadCountsCache?.feeds === state.feeds &&
+        unreadCountsCache.articles === state.articles
+      ) {
+        const { total, byFeed, byFolder } = unreadCountsCache.result;
+        return { total, byFeed: { ...byFeed }, byFolder: { ...byFolder } };
+      }
+      const byFeed: Record<string, number> = {};
+      const byFolder: Record<string, number> = {};
+      let total = 0;
+      for (const article of state.articles) {
+        if (article.isRead || article.isMuted) continue;
+        total++;
+        byFeed[article.feedId] = (byFeed[article.feedId] ?? 0) + 1;
+        const folderId = indexedFeedById.get(article.feedId)?.folderId;
+        if (folderId) byFolder[folderId] = (byFolder[folderId] ?? 0) + 1;
+      }
+      unreadCountsCache = { feeds: state.feeds, articles: state.articles, result: { total, byFeed, byFolder } };
+      return { total, byFeed: { ...byFeed }, byFolder: { ...byFolder } };
+    },
+
+    getFilteredArticles(filter) {
+      return queryArticles(filter);
+    },
+
+    flushPersist,
 
     getHighlightsForArticle(articleId) {
       return state.highlights
@@ -443,7 +577,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         return { ...article, isRead: read, readAt: stamp };
       });
       if (!changed) return;
-      await persist();
+      markDirty();
       emit();
     },
 
@@ -465,32 +599,32 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         return { ...article, isRead: true, readAt: stamp };
       });
       if (updated > 0) {
-        await persist();
+        markDirty();
         emit();
       }
       return updated;
     },
 
     async toggleStar(articleId) {
-      let next = false;
-      state.articles = state.articles.map((article) => {
-        if (article.id !== articleId) return article;
-        next = !article.isStarred;
-        return { ...article, isStarred: next };
-      });
-      await persist();
+      const article = state.articles.find((item) => item.id === articleId);
+      if (!article) return false;
+      const next = !article.isStarred;
+      state.articles = state.articles.map((item) =>
+        item.id === articleId ? { ...item, isStarred: next } : item,
+      );
+      markDirty();
       emit();
       return next;
     },
 
     async toggleReadLater(articleId) {
-      let next = false;
-      state.articles = state.articles.map((article) => {
-        if (article.id !== articleId) return article;
-        next = !article.isReadLater;
-        return { ...article, isReadLater: next };
-      });
-      await persist();
+      const article = state.articles.find((item) => item.id === articleId);
+      if (!article) return false;
+      const next = !article.isReadLater;
+      state.articles = state.articles.map((item) =>
+        item.id === articleId ? { ...item, isReadLater: next } : item,
+      );
+      markDirty();
       emit();
       return next;
     },
@@ -510,7 +644,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       state.articles = state.articles.map((a) =>
         a.id === articleId ? { ...a, fullTextBlocks: blocks, fullTextFetchedAt: fetchedAt } : a,
       );
-      await persist();
+      await persistNow();
       emit();
       return {
         articleId,
@@ -537,30 +671,34 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         updatedAt: ts,
       };
       state.highlights = [highlight, ...state.highlights];
-      await persist();
+      markDirty();
       emit();
       return highlight;
     },
 
     async updateHighlight(id, patch) {
       const ts = now();
-      state.highlights = state.highlights.map((h) =>
-        h.id === id
-          ? {
-              ...h,
-              note: patch.note !== undefined ? patch.note.trim() || undefined : h.note,
-              color: patch.color ?? h.color,
-              updatedAt: ts,
-            }
-          : h,
-      );
-      await persist();
+      let changed = false;
+      state.highlights = state.highlights.map((h) => {
+        if (h.id !== id) return h;
+        changed = true;
+        return {
+          ...h,
+          note: patch.note !== undefined ? patch.note.trim() || undefined : h.note,
+          color: patch.color ?? h.color,
+          updatedAt: ts,
+        };
+      });
+      if (!changed) return;
+      markDirty();
       emit();
     },
 
     async removeHighlight(id) {
-      state.highlights = state.highlights.filter((h) => h.id !== id);
-      await persist();
+      const next = state.highlights.filter((h) => h.id !== id);
+      if (next.length === state.highlights.length) return;
+      state.highlights = next;
+      markDirty();
       emit();
     },
 
@@ -624,7 +762,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       };
       state.feeds = [...state.feeds, feed];
       mergeParsedArticles(feed, parsed.articles);
-      await persist();
+      await persistNow();
       emit();
       return feed;
     },
@@ -634,7 +772,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       if (patch.muted !== undefined || patch.folderId !== undefined) {
         applyRulesToAll();
       }
-      await persist();
+      await persistNow();
       emit();
     },
 
@@ -643,7 +781,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       state.articles = state.articles.filter((a) => a.feedId !== id);
       state.highlights = state.highlights.filter((h) => h.feedId !== id);
       state.rules = state.rules.filter((r) => r.feedId !== id);
-      await persist();
+      await persistNow();
       emit();
     },
 
@@ -657,7 +795,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         createdAt: now(),
       };
       state.folders = [...state.folders, folder];
-      await persist();
+      await persistNow();
       emit();
       return folder;
     },
@@ -666,7 +804,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       const trimmed = name.trim();
       if (!trimmed) throw new Error("Folder name cannot be empty");
       state.folders = state.folders.map((f) => (f.id === id ? { ...f, name: trimmed } : f));
-      await persist();
+      await persistNow();
       emit();
     },
 
@@ -674,7 +812,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       state.folders = state.folders.filter((f) => f.id !== id);
       state.feeds = state.feeds.map((f) => (f.folderId === id ? { ...f, folderId: null } : f));
       state.rules = state.rules.map((r) => (r.folderId === id ? { ...r, folderId: undefined } : r));
-      await persist();
+      await persistNow();
       emit();
     },
 
@@ -699,11 +837,17 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       const feedIds = state.feeds.map((f) => f.id);
       const results: RefreshFeedResult[] = new Array(feedIds.length);
       let cursor = 0;
+      let lastProgressEmitAt = startedAt - 200;
 
       const worker = async () => {
         while (cursor < feedIds.length) {
           const idx = cursor++;
           results[idx] = await refreshSingleFeed(feedIds[idx], false);
+          const progressAt = now();
+          if (progressAt - lastProgressEmitAt >= 200) {
+            lastProgressEmitAt = progressAt;
+            emit();
+          }
         }
       };
 
@@ -713,7 +857,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       const finishedAt = now();
       state.isRefreshing = false;
       state.lastRefreshAt = finishedAt;
-      await persist();
+      await persistNow();
       emit();
 
       return {
@@ -760,7 +904,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
         }
       }
 
-      await persist();
+      await persistNow();
       emit();
       return {
         foldersAdded: state.folders.length - folderBefore,
@@ -782,7 +926,7 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
       };
       state.rules = [rule, ...state.rules];
       applyRulesToAll();
-      await persist();
+      await persistNow();
       emit();
       return rule;
     },
@@ -790,20 +934,20 @@ export function createFeedddStore(options: CreateFeedddStoreOptions = {}): Feedd
     async updateRule(id, patch) {
       state.rules = state.rules.map((r) => (r.id === id ? { ...r, ...patch } : r));
       applyRulesToAll();
-      await persist();
+      await persistNow();
       emit();
     },
 
     async removeRule(id) {
       state.rules = state.rules.filter((r) => r.id !== id);
       applyRulesToAll();
-      await persist();
+      await persistNow();
       emit();
     },
 
     async updatePrefs(patch): Promise<ReaderPrefs> {
       state.prefs = { ...state.prefs, ...patch };
-      await persist();
+      markDirty();
       emit();
       return { ...state.prefs };
     },
