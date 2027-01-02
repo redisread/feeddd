@@ -10,13 +10,14 @@
 
 ## Verification
 
-Before opening or merging a PR, run:
+Non-deploy PR/push CI (`.github/workflows/ci.yml`) has been removed to keep feedback fast and avoid redundant CI runs.
+
+Before opening or updating a PR, run the full local verification script and include its summary in the PR description:
 
 ```sh
-nsh check .
-node --test src/core/*.test.mjs
-nsh test .
-nsh build .
+./scripts/verify.sh
 ```
 
-All code changes go through Stamp PRs with independent review and green CI (`quality`).
+The script runs `nsh check .`, `node --test src/core/*.test.mjs`, `nsh test .`, `nsh build .`, and reports `git status --short` (`.nsh/` is gitignored).
+
+All code changes still go through Stamp PRs with independent code review. Ongoing repository health is monitored by the scheduled daily workflow `.github/workflows/nightly.yml` (02:00 Asia/Shanghai), which runs `./scripts/verify.sh` and tracks failures in a single GitHub Issue.
