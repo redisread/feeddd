@@ -1,0 +1,195 @@
+name: Nightly CI
+
+on:
+  schedule:
+    # 02:00 Asia/Shanghai
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print planned tracker action without creating, updating, or closing Issues"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feeddd-nightly
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Read NSH version
+        id: nsh-version
+        run: echo "version=$(tr -d '[:space:]' < .nsh_version)" >> "$GITHUB_OUTPUT"
+      - name: Set up NSH
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
+      - name: Full verification (scripts/verify.sh)
+        run: ./scripts/verify.sh
+
+  report:
+    needs: [quality]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      QUALITY_RESULT: ${{ needs.quality.result }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+      EVENT_NAME: ${{ github.event_name }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_SHA: ${{ github.sha }}
+      STEP_SUMMARY: ${{ github.step_summary }}
+    steps:
+      - name: Update single nightly failure tracker Issue
+        run: |
+          node <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const fs = require("node:fs");
+
+          const marker = "<!-- feeddd-nightly-tracker -->";
+          const title = "[Nightly CI] Full verification failed";
+          const repo = process.env.REPO;
+          const result = process.env.QUALITY_RESULT;
+          const dryRun = process.env.DRY_RUN === "true";
+          const eventName = process.env.EVENT_NAME;
+          const runUrl = process.env.RUN_URL;
+          const sha = process.env.COMMIT_SHA;
+          const shortSha = sha.slice(0, 7);
+          const timestamp = new Date().toISOString();
+          const summaryPath = process.env.STEP_SUMMARY;
+
+          function ghApi(endpoint, method = "GET", payload = undefined) {
+            const args = ["api", "--method", method, endpoint];
+            const opts = { encoding: "utf8" };
+            if (payload !== undefined) {
+              args.push("--input", "-");
+              opts.input = JSON.stringify(payload);
+            }
+            const out = execFileSync("gh", args, opts);
+            return out ? JSON.parse(out) : null;
+          }
+
+          function writeSummary(lines) {
+            const text = lines.join("\n") + "\n";
+            console.log(text);
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, text, "utf8");
+            }
+          }
+
+          // Strongly consistent lookup (avoids GitHub search index lag).
+          const openIssues = ghApi(`repos/${repo}/issues?state=open&per_page=100`);
+          const tracker = openIssues.find(
+            (issue) => !issue.pull_request && typeof issue.body === "string" && issue.body.includes(marker),
+          );
+
+          if (result !== "success") {
+            const body = [
+              marker,
+              `Nightly full verification failed.`,
+              "",
+              `- **Result**: \`${result}\``,
+              `- **Commit**: \`${shortSha}\` (\`${sha}\`)`,
+              `- **Trigger**: \`${eventName}\``,
+              `- **Run**: ${runUrl}`,
+              `- **Updated**: \`${timestamp}\``,
+              "",
+              "This tracker Issue is updated automatically by `.github/workflows/nightly.yml` and will be closed once a subsequent nightly run passes.",
+            ].join("\n");
+
+            if (dryRun) {
+              const action = tracker
+                ? `Would update open tracker Issue #${tracker.number} and comment failure details.`
+                : `Would create new tracker Issue "${title}".`;
+              writeSummary([
+                "### Nightly CI Report (dry_run)",
+                "",
+                `- **Quality result**: \`${result}\``,
+                `- **Commit**: \`${shortSha}\``,
+                `- **Run**: ${runUrl}`,
+                `- **Planned action**: ${action}`,
+              ]);
+              process.exit(0);
+            }
+
+            if (tracker) {
+              ghApi(`repos/${repo}/issues/${tracker.number}`, "PATCH", { body });
+              ghApi(`repos/${repo}/issues/${tracker.number}/comments`, "POST", {
+                body: `Nightly CI failed again (\`${result}\`) at \`${shortSha}\` via \`${eventName}\`.\n\nRun: ${runUrl}`,
+              });
+              writeSummary([
+                "### Nightly CI Report",
+                "",
+                `- **Quality result**: \`${result}\``,
+                `- **Action**: Updated tracker Issue #${tracker.number} and added failure comment.`,
+                `- **Issue**: ${tracker.html_url}`,
+              ]);
+            } else {
+              const created = ghApi(`repos/${repo}/issues`, "POST", { title, body });
+              writeSummary([
+                "### Nightly CI Report",
+                "",
+                `- **Quality result**: \`${result}\``,
+                `- **Action**: Created tracker Issue #${created.number}.`,
+                `- **Issue**: ${created.html_url}`,
+              ]);
+            }
+            process.exit(0);
+          }
+
+          if (tracker) {
+            if (dryRun) {
+              writeSummary([
+                "### Nightly CI Report (dry_run)",
+                "",
+                `- **Quality result**: \`${result}\``,
+                `- **Commit**: \`${shortSha}\``,
+                `- **Run**: ${runUrl}`,
+                `- **Planned action**: Would comment recovery and close tracker Issue #${tracker.number}.`,
+              ]);
+              process.exit(0);
+            }
+
+            ghApi(`repos/${repo}/issues/${tracker.number}/comments`, "POST", {
+              body: `Nightly CI recovered (\`success\`) at \`${shortSha}\` via \`${eventName}\`.\n\nRun: ${runUrl}\n\nClosing this tracker Issue automatically.`,
+            });
+            ghApi(`repos/${repo}/issues/${tracker.number}`, "PATCH", {
+              state: "closed",
+              state_reason: "completed",
+            });
+            writeSummary([
+              "### Nightly CI Report",
+              "",
+              `- **Quality result**: \`${result}\``,
+              `- **Action**: Commented recovery and closed tracker Issue #${tracker.number}.`,
+              `- **Issue**: ${tracker.html_url}`,
+            ]);
+          } else {
+            writeSummary([
+              "### Nightly CI Report",
+              "",
+              `- **Quality result**: \`${result}\``,
+              `- **Commit**: \`${shortSha}\``,
+              `- **Run**: ${runUrl}`,
+              "- **Action**: No open tracker Issue; nothing to update.",
+            ]);
+          }
+          EOF
